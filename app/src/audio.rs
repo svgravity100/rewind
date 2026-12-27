@@ -212,6 +212,17 @@ fn to_i16(samples: &[f32]) -> Vec<u8> {
     b
 }
 
+fn reset_samples(buffer: &mut Vec<f32>, frames: usize) {
+    // Drop pause-sized allocations once blocks are small again. Leave room for jitter.
+    const MAX_CACHED_SAMPLES: usize = RATE as usize * 2 / 4; // 250 ms, stereo
+    if buffer.capacity() > MAX_CACHED_SAMPLES && frames * 2 <= MAX_CACHED_SAMPLES / 2 {
+        *buffer = Vec::new();
+    }
+    // take() adds to the block; even a short read must leave silence in the tail.
+    buffer.clear();
+    buffer.resize(frames * 2, 0.0);
+}
+
 pub fn run(cfg: AudioConfig, stop: Arc<AtomicBool>, tx: Sender<WriterMsg>, t0: Instant, shared: Arc<Shared>) {
     crate::util::time_critical();
     let order = if cfg.mix_only { vec![Track::Mix] } else { tracks(cfg.game, cfg.chat, cfg.mic) };
@@ -223,6 +234,7 @@ pub fn run(cfg: AudioConfig, stop: Arc<AtomicBool>, tx: Sender<WriterMsg>, t0: I
     let mut mic: Option<Source> = cfg.mic.then(|| spawn_source(Target::Mic));
     let mut last_scan = Instant::now() - Duration::from_secs(60);
     let mut emitted: Option<u64> = None;
+    let (mut g, mut c, mut m) = (Vec::new(), Vec::new(), Vec::new());
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(20));
@@ -275,9 +287,9 @@ pub fn run(cfg: AudioConfig, stop: Arc<AtomicBool>, tx: Sender<WriterMsg>, t0: I
             continue;
         }
         let n = (target - start) as usize;
-        let mut g = vec![0f32; n * 2];
-        let mut c = vec![0f32; n * 2];
-        let mut m = vec![0f32; n * 2];
+        reset_samples(&mut g, n);
+        reset_samples(&mut c, n);
+        reset_samples(&mut m, n);
         let mut peaks = [0f32; 3];
         if let Some(s) = &game {
             take(&s.q, n, &mut g, &mut peaks[0]);
@@ -311,5 +323,30 @@ pub fn run(cfg: AudioConfig, stop: Arc<AtomicBool>, tx: Sender<WriterMsg>, t0: I
             }
         }
         emitted = Some(target);
+    }
+}
+
+#[test]
+fn reset_samples_releases_spike_after_pause() {
+    let mut buffer = Vec::new();
+    reset_samples(&mut buffer, RATE as usize * 2);
+    assert_eq!(buffer.len(), RATE as usize * 4);
+    reset_samples(&mut buffer, 960);
+    assert_eq!(buffer.len(), 1920);
+    assert!(buffer.capacity() <= RATE as usize / 2);
+}
+
+#[test]
+fn reset_samples_reuses_silent_stereo() {
+    let mut buffer = vec![0.5; 960 * 2];
+    let capacity = buffer.capacity();
+    let storage = buffer.as_ptr();
+    for frames in [960, 480, 960] {
+        reset_samples(&mut buffer, frames);
+        assert_eq!(buffer.len(), frames * 2);
+        assert!(buffer.iter().all(|&s| s == 0.0));
+        assert_eq!(buffer.capacity(), capacity);
+        assert_eq!(buffer.as_ptr(), storage);
+        buffer.fill(0.5);
     }
 }

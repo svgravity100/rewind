@@ -503,6 +503,21 @@ fn close(cur: &mut Option<Cur>, segs: &mut VecDeque<Arc<Segment>>) {
     }
 }
 
+fn disk_update_due(now_ms: u64, next_ms: &mut u64) -> bool {
+    if now_ms < *next_ms {
+        return false;
+    }
+    *next_ms = now_ms + 250;
+    true
+}
+
+#[test]
+fn disk_update_cadence() {
+    let mut next_ms = 0;
+    let due = [0, 0, 249, 250, 5000, 5001].map(|now| disk_update_due(now, &mut next_ms));
+    assert_eq!(due, [true, false, false, true, true, false]);
+}
+
 fn writer_thread(
     rx: Receiver<WriterMsg>,
     shared: Arc<Shared>,
@@ -516,6 +531,7 @@ fn writer_thread(
     }
     let mut segs: VecDeque<Arc<Segment>> = VecDeque::new();
     let mut cur: Option<Cur> = None;
+    let mut next_disk_update_ms = 0;
     let mut n = 0u64;
     let mut reported = false;
     let mut report = |msg: String| {
@@ -661,14 +677,17 @@ fn writer_thread(
         let oldest = segs.front().map(|s| s.start_ms).or(cur.as_ref().map(|c| c.seg.start_ms));
         let buffered = oldest.map_or(0, |o| now.saturating_sub(o)).min(window);
         shared.buffered_ms.store(buffered, Ordering::Relaxed);
-        let mut bytes: u64 = segs.iter().map(|s| s.bytes.load(Ordering::Relaxed)).sum();
-        if let Some(c) = &cur {
-            bytes += c.seg.bytes.load(Ordering::Relaxed);
-            if c.vw.is_some() {
-                bytes += spec.bitrate as u64 / 8 * now.saturating_sub(c.seg.start_ms) / 1000;
+        // Only the UI estimate needs a full scan, not every frame or audio block.
+        if disk_update_due(now, &mut next_disk_update_ms) {
+            let mut bytes: u64 = segs.iter().map(|s| s.bytes.load(Ordering::Relaxed)).sum();
+            if let Some(c) = &cur {
+                bytes += c.seg.bytes.load(Ordering::Relaxed);
+                if c.vw.is_some() {
+                    bytes += spec.bitrate as u64 / 8 * now.saturating_sub(c.seg.start_ms) / 1000;
+                }
             }
+            shared.disk_bytes.store(bytes, Ordering::Relaxed);
         }
-        shared.disk_bytes.store(bytes, Ordering::Relaxed);
     }
     close(&mut cur, &mut segs);
     // Let finalisers finish before the files are removed.
