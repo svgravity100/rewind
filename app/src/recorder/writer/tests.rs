@@ -112,10 +112,13 @@ fn synthetic_mp4_survives_queue_and_immediate_stop_in_every_mode() {
         );
         assert_eq!(queue.pending(), 0);
         match results.try_recv().unwrap() {
-            AppEvent::Saved { path, .. } => assert_eq!(path, out),
+            AppEvent::Saved { path, secs, .. } => {
+                assert_eq!(path, out);
+                assert_eq!(secs, 6.0 / 30.0);
+            }
             AppEvent::Error(msg) => panic!("{mode:?}: {msg}"),
         }
-        assert_eq!(crate::mp4::read(&out).unwrap().frames.len(), 6);
+        mf::assert_h264_samples(&fs::read(&out).unwrap(), 6);
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     }
 }

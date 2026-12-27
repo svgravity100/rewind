@@ -45,9 +45,94 @@ fn memory_mp4_finalizes_on_another_thread() {
     assert_eq!(&bytes[4..8], b"ftyp");
     assert!(bytes.windows(4).any(|s| s == b"moov"));
     assert!(bytes.windows(4).any(|s| s == b"mdat"));
-    let segment = crate::mp4::parse(bytes).unwrap();
-    assert_eq!(segment.frames.len(), 3);
-    assert!(segment.frames[0].key);
+    assert_h264_samples(&bytes, 3);
+}
+
+#[test]
+fn software_mp4_retains_timing_across_segment_boundaries() {
+    com_init();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rewind-sw-mp4-{nonce}"));
+    std::fs::create_dir(&dir).unwrap();
+    let input = dir.join("input.mp4");
+    let out = dir.join("joined.mp4");
+    let mut writer =
+        VideoSegWriter::create_with(&input, 640, 360, 30, 1_000_000, Codec::H264, false, None)
+            .unwrap();
+    let frame = vec![128; 640 * 360 * 3 / 2];
+    for index in 0..6 {
+        writer.write(&frame, index).unwrap();
+    }
+    writer.finish().unwrap();
+    // Reuse the same bitstream at two different positions in the buffer.
+    let segments = [30, 36].map(|base_slot| SegRef {
+        mp4: input.clone(),
+        audio: PathBuf::new(),
+        base_slot,
+    });
+    let spec = crate::avi::ClipSpec {
+        from_ms: 1000,
+        to_ms: 1375,
+        fps: 30,
+        width: 640,
+        height: 360,
+        audio_tracks: 0,
+        mix_weights: None,
+    };
+    let result = save_mf(&segments, &spec, &out).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_h264_samples(&bytes, 12);
+    assert_eq!(result.frames, 12);
+}
+
+/// Check the 30 fps test samples, not eligibility for the fast copy path.
+/// The software H.264 encoder can emit B-frames with nonzero composition offsets.
+#[cfg(test)]
+pub(crate) fn assert_h264_samples(bytes: &[u8], expected: usize) {
+    com_init();
+    startup().unwrap();
+    // SAFETY: COM and MF are initialized on this thread. The memory stream
+    // copies the input and the reader and its backing streams stay local.
+    unsafe {
+        let stream = SHCreateMemStream(Some(bytes)).expect("open MP4 in memory");
+        let source = MFCreateMFByteStreamOnStream(&stream).unwrap();
+        let reader = MFCreateSourceReaderFromByteStream(&source, None).unwrap();
+        let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let ty = reader.GetNativeMediaType(video, 0).unwrap();
+        assert_eq!(ty.GetGUID(&MF_MT_SUBTYPE).unwrap(), MFVideoFormat_H264);
+        let mut times = Vec::new();
+        loop {
+            let mut flags = 0;
+            let mut sample = None;
+            reader
+                .ReadSample(video, 0, None, Some(&mut flags), None, Some(&mut sample))
+                .unwrap();
+            assert_eq!(flags & MF_SOURCE_READERF_ERROR.0 as u32, 0);
+            if let Some(sample) = sample {
+                assert!(sample.GetTotalLength().unwrap() > 0);
+                if times.is_empty() {
+                    assert_ne!(sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap(), 0);
+                }
+                times.push(sample.GetSampleTime().unwrap());
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+        }
+        assert_eq!(times.len(), expected, "presentation times: {times:?}");
+        times.sort_unstable();
+        for (i, ts) in times.iter().enumerate() {
+            let elapsed = ts - times[0];
+            assert!(
+                (elapsed - i as i64 * HNS / 30).abs() < HNS / 1000,
+                "{times:?}"
+            );
+        }
+    }
 }
 
 pub fn startup() -> Result<(), String> {
@@ -525,6 +610,10 @@ fn read_video(
             .map_err(e("Чтение буфера"))?;
         r.SetStreamSelection(vs, true).map_err(e("Чтение буфера"))?;
         let ty = r.GetNativeMediaType(vs, 0).map_err(e("Чтение буфера"))?;
+        // Each segment starts at local frame zero. With B-frames the MP4
+        // source can report the first PTS one or more frames after DTS zero.
+        // Use capture-relative times for both key selection and clip bounds.
+        let mut first_pts = None;
         loop {
             let mut flags = 0u32;
             let mut ts = 0i64;
@@ -539,7 +628,8 @@ fn read_video(
             }
             let Some(s) = s else { continue };
             let key = s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-            if !f(s, ts, key)? {
+            let origin = *first_pts.get_or_insert(ts);
+            if !f(s, ts - origin, key)? {
                 break;
             }
         }
@@ -904,6 +994,19 @@ fn load_segment(s: &SegRef, base: i64, start: i64, end: i64, srcs: &[TrackSrc]) 
             return Ok(false);
         }
         if t >= start {
+            // Shift the original PTS and DTS together. Replacing just PTS
+            // with capture time loses the composition offsets for B-frames.
+            // SAFETY: this reader owns the sample until it hands it to the writer.
+            unsafe {
+                let shift = base - start;
+                let pts = smp.GetSampleTime().map_err(e("Время кадра"))?;
+                smp.SetSampleTime(pts + shift).map_err(e("Время кадра"))?;
+                if let Ok(dts) = smp.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
+                    let adjusted = (dts as i64 + shift).max(0) as u64;
+                    smp.SetUINT64(&MFSampleExtension_DecodeTimestamp, adjusted)
+                        .map_err(e("Время декодирования"))?;
+                }
+            }
             l.video.push((smp, t));
         }
         Ok(true)
@@ -964,6 +1067,12 @@ pub static SEQUENTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// Testing only: always save through Media Foundation.
 pub static NO_COPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Frame timestamps are truncated to 100 ns units. Recover the nearest slot
+// before counting the final frame, including any gaps between captured frames.
+fn clip_frame_span(start: i64, last: i64, fps: i64) -> u64 {
+    (((last - start) * fps + HNS / 2) / HNS) as u64 + 1
+}
 
 /// Join buffer segments into one MP4 for the time range in `spec`.
 ///
@@ -1209,7 +1318,7 @@ fn save_copy(
             ntracks * plan.len()
         );
     }
-    let length_frames = ((last_t - start) * fps / HNS) as u64 + 1;
+    let length_frames = clip_frame_span(start, last_t, fps);
     Ok(crate::avi::ClipResult { frames: length_frames, bytes, truncated: false })
 }
 
@@ -1345,7 +1454,6 @@ fn save_mf(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result<c
                     }
                 }
                 for (smp, t) in l.video {
-                    smp.SetSampleTime(t - start).map_err(e("Видео"))?;
                     sw.WriteSample(vidx, &smp).map_err(e("Видео"))?;
                     frames += 1;
                     last_t = last_t.max(t);
@@ -1390,7 +1498,7 @@ fn save_mf(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result<c
         let bytes = std::fs::metadata(out)
             .map_err(|x| format!("Размер клипа MP4: {x}"))?
             .len();
-        let length_frames = ((last_t - start) * fps / HNS) as u64 + 1;
+        let length_frames = clip_frame_span(start, last_t, fps);
         Ok(crate::avi::ClipResult {
             frames: length_frames,
             bytes,
