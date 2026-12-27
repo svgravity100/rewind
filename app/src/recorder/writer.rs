@@ -89,6 +89,7 @@ impl Current {
         spec: Spec,
         slot: u64,
         manager: Option<&IMFDXGIDeviceManager>,
+        encoder: &mut mf::SegmentEncoder,
     ) -> Result<&mut mf::VideoSegWriter, String> {
         if self.video.is_none() {
             let Spec {
@@ -100,16 +101,15 @@ impl Current {
                 ..
             } = spec;
             let path = dir.join(format!("seg{:06}.mp4", self.entry.index));
-            let writer = if spec.storage != StorageMode::Disk {
-                let (writer, stream) =
-                    mf::VideoSegWriter::create_memory(w, h, fps, bitrate, codec, manager)?;
-                self.memory = Some(stream);
-                writer
-            } else if let Some(manager) = manager {
-                mf::VideoSegWriter::create_gpu(&path, w, h, fps, bitrate, codec, manager)?
-            } else {
-                mf::VideoSegWriter::create(&path, w, h, fps, bitrate, codec)?
-            };
+            let (writer, memory) = encoder.open(
+                (spec.storage == StorageMode::Disk).then_some(path.as_path()),
+                (w, h),
+                fps,
+                bitrate,
+                codec,
+                manager,
+            )?;
+            self.memory = memory;
             self.entry.base_slot = slot;
             self.video = Some(writer);
         }
@@ -176,6 +176,7 @@ struct History {
     session: Session,
     segments: VecDeque<Arc<Segment>>,
     cur: Option<Current>,
+    encoder: mf::SegmentEncoder,
     index: u64,
     epoch: u64,
     shared: Arc<Shared>,
@@ -197,6 +198,11 @@ impl History {
 
     fn abandon(&mut self) {
         if let Some(cur) = self.cur.take() {
+            // An audio-only interval never started a video stream. The
+            // encoder is already drained and can be reused as-is.
+            if cur.video.is_some() {
+                self.encoder.abort();
+            }
             let seg = Segment::new(&self.session.dir, cur.entry.clone(), 0, self.spec.storage);
             drop(cur);
             drop(seg);
@@ -207,6 +213,15 @@ impl History {
         if self.cur.as_ref().is_some_and(|c| !c.has_picture) {
             self.abandon();
             return;
+        }
+        if let Some(writer) = self.cur.as_ref().and_then(|cur| cur.video.as_ref()) {
+            if let Err(msg) = self.encoder.drain(writer) {
+                report(&self.events, msg);
+                self.shared.dropped_encode.fetch_add(1, Relaxed);
+                self.abandon();
+                self.epoch += 1;
+                return;
+            }
         }
         let Some(mut cur) = self.cur.take() else {
             return;
@@ -289,7 +304,7 @@ impl History {
         now: u64,
         slot: u64,
         manager: Option<&IMFDXGIDeviceManager>,
-        write: impl FnOnce(&mut mf::VideoSegWriter, u64) -> Result<(), String>,
+        input: mf::VideoFrame<'_>,
     ) -> Result<(), String> {
         if self
             .cur
@@ -308,8 +323,8 @@ impl History {
         } else {
             0
         };
-        let encoder = cur.encoder(&self.session.dir, spec, slot, manager)?;
-        write(encoder, local)?;
+        let writer = cur.encoder(&self.session.dir, spec, slot, manager, &mut self.encoder)?;
+        self.encoder.write(writer, input, local)?;
         cur.has_picture = true;
         cur.entry.start_ms = cur.entry.start_ms.min(now);
         cur.entry.end_ms = cur
@@ -428,6 +443,7 @@ pub(super) fn run(
         session,
         segments: VecDeque::new(),
         cur: None,
+        encoder: Default::default(),
         index: 0,
         epoch: 0,
         shared: shared.clone(),
@@ -552,7 +568,9 @@ fn process(h: &mut History, rx: Receiver<WriterMsg>, t0: Instant, queue: &SaveQu
         if matches!(msg, Some(WriterMsg::Raw { .. } | WriterMsg::Gpu { .. })) {
             h.shared.raw_queued.fetch_sub(1, Relaxed);
         }
-        let gpu_frame = matches!(msg, Some(WriterMsg::Gpu { .. }));
+        // A direct transform failure need not imply a failed capture
+        // device. Give the standard GPU writer a chance before CPU fallback.
+        let standard_gpu = matches!(msg, Some(WriterMsg::Gpu { .. })) && h.encoder.using_standard();
         let media = timestamp.unwrap_or(now);
         let result = match msg {
             Some(WriterMsg::Stop) => Ok(()),
@@ -574,6 +592,7 @@ fn process(h: &mut History, rx: Receiver<WriterMsg>, t0: Instant, queue: &SaveQu
             }
             Some(WriterMsg::Discontinuity) => {
                 h.close();
+                h.encoder = Default::default();
                 h.epoch += 1;
                 capture_generation += 1;
                 manager = None;
@@ -581,6 +600,10 @@ fn process(h: &mut History, rx: Receiver<WriterMsg>, t0: Instant, queue: &SaveQu
                 Ok(())
             }
             Some(WriterMsg::Device(m)) => {
+                if h.cur.as_ref().is_some_and(|cur| cur.video.is_some()) {
+                    h.close();
+                }
+                h.encoder = Default::default();
                 manager = Some(m);
                 retry_at = 0;
                 Ok(())
@@ -603,17 +626,15 @@ fn process(h: &mut History, rx: Receiver<WriterMsg>, t0: Instant, queue: &SaveQu
                 h.record(media, avi::KIND_AUDIO + track, pos, &data)
             }
             Some(WriterMsg::Raw { slot, data }) => {
-                h.frame(media, slot, None, |w, pos| w.write(&data, pos))
+                h.frame(media, slot, None, mf::VideoFrame::Nv12(&data))
             }
             Some(WriterMsg::Gpu { slot, sample }) => match &manager {
-                Some(m) => h.frame(media, slot, Some(&m.0), |w, pos| {
-                    w.write_sample(&sample.0, pos)
-                }),
+                Some(m) => h.frame(media, slot, Some(&m.0), mf::VideoFrame::Texture(&sample.0)),
                 None => Err("Нет устройства кодировщика".into()),
             },
         };
         if let Err(msg) = result {
-            if gpu_frame {
+            if standard_gpu {
                 h.shared
                     .gpu_failed
                     .store(true, std::sync::atomic::Ordering::Release);

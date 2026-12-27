@@ -18,6 +18,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
+mod session;
+pub use session::{SegmentEncoder, VideoFrame};
+
 const HNS: i64 = 10_000_000;
 
 #[test]
@@ -341,7 +344,27 @@ impl VideoSegWriter {
         d3d: Option<&IMFDXGIDeviceManager>,
     ) -> Result<(Self, MemoryVideo), String> {
         startup()?;
-        let create = |hardware| unsafe {
+        let create = |hardware| {
+            Self::memory_sink(hardware, d3d, |sw| {
+                Self::begin(sw, w, h, fps, bitrate, codec)
+            })
+        };
+        match create(true) {
+            Err(hardware) if d3d.is_none() => create(false).map_err(|software| {
+                format!("Аппаратный кодировщик: {hardware}; программный: {software}")
+            }),
+            result => result,
+        }
+    }
+
+    fn memory_sink(
+        hardware: bool,
+        d3d: Option<&IMFDXGIDeviceManager>,
+        begin: impl FnOnce(IMFSinkWriter) -> Result<Self, String>,
+    ) -> Result<(Self, MemoryVideo), String> {
+        // SAFETY: the writer retains its byte stream, and MemoryVideo owns a
+        // separate reference to the backing stream until after finalization.
+        unsafe {
             // The MF adapter derives write access from IStream::Stat. It
             // treats CreateStreamOnHGlobal as read-only; SHCreateMemStream
             // exposes a writable stream with the same diskless lifetime.
@@ -362,16 +385,10 @@ impl VideoSegWriter {
             let attrs = sink_writer_attrs(hardware, d3d).map_err(e("Запись MP4 в памяти"))?;
             let sw = MFCreateSinkWriterFromURL(PCWSTR::null(), &byte_stream, &attrs)
                 .map_err(e("Запись MP4 в памяти"))?;
-            let mut writer = Self::begin(sw, w, h, fps, bitrate, codec)?;
+            let mut writer = begin(sw)?;
             let finalized = Arc::new(AtomicBool::new(false));
             writer.finalized = Some(Arc::clone(&finalized));
             Ok((writer, MemoryVideo { stream, finalized }))
-        };
-        match create(true) {
-            Err(hardware) if d3d.is_none() => create(false).map_err(|software| {
-                format!("Аппаратный кодировщик: {hardware}; программный: {software}")
-            }),
-            result => result,
         }
     }
 

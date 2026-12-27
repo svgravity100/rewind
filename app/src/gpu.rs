@@ -689,6 +689,8 @@ fn probe_on_device(
 
 #[cfg(test)]
 mod tests {
+    mod nvenc;
+
     use super::*;
     use std::cell::Cell;
     use std::time::{Duration, Instant};

@@ -45,6 +45,7 @@ fn fixture(storage: StorageMode) -> (TestDir, History, Receiver<Finalize>, Recei
         session,
         segments: VecDeque::new(),
         cur: None,
+        encoder: Default::default(),
         index: 0,
         epoch: 0,
         shared,
@@ -121,6 +122,56 @@ fn synthetic_mp4_survives_queue_and_immediate_stop_in_every_mode() {
         mf::assert_h264_samples(&fs::read(&out).unwrap(), 6);
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     }
+}
+
+#[test]
+#[ignore = "requires NVIDIA HEVC; run alone to measure process handles"]
+fn nvenc_keeps_session_across_audio_only_intervals() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let handles = || {
+        let mut count = 0;
+        // SAFETY: pseudo-handle for this process and a writable local count.
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count).unwrap() };
+        count
+    };
+    mf::com_init();
+    let (_root, mut h, finished, _spills) = fixture(StorageMode::Ram);
+    h.spec.format = Format::Mp4;
+    h.spec.codec = Codec::Hevc;
+    h.spec.w = 640;
+    h.spec.h = 360;
+    let data = vec![128; 640 * 360 * 3 / 2];
+    let mut before = 0;
+    for i in 0..40 {
+        let now = i * 20_000;
+        for offset in [0, 1, 30] {
+            h.frame(
+                now + offset * 1000 / 30,
+                i * 600 + offset,
+                None,
+                mf::VideoFrame::Nv12(&data),
+            )
+            .unwrap();
+        }
+        h.rotate_if_due(now + 10_000);
+        assert!(h.encoder.using_nvenc());
+        let (cur, seg) = finished.try_recv().unwrap();
+        cur.finish(&seg).unwrap();
+        let payload = seg.snapshot(Duration::ZERO).unwrap().unwrap();
+        let mp4 = crate::mp4::parse(payload.video.clone().unwrap()).unwrap();
+        assert_eq!(mp4.frames.len(), 3);
+        assert!(mp4.frames[0].key);
+        assert!(mp4.frames[2].time.abs_diff(mp4.timescale as u64) <= 1);
+        h.record(now + 10_000, avi::KIND_AUDIO, 0, &[0; 4]).unwrap();
+        h.rotate_if_due(now + 20_000);
+        assert!(finished.is_empty());
+        if i == 7 {
+            before = handles();
+        }
+    }
+    let growth = i64::from(handles()) - i64::from(before);
+    eprintln!("HEVC NV12 + audio-only intervals: {growth:+} handles over 32 rotations");
+    assert!(growth <= 48);
 }
 
 #[test]
