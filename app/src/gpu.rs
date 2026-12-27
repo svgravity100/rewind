@@ -692,8 +692,9 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Foundation::{E_NOINTERFACE, HMODULE};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
 
     #[test]
     fn monitor_recovery_uses_stable_identity() {
@@ -751,11 +752,11 @@ mod tests {
         );
     }
 
-    fn standalone_video_device() -> Result<ID3D11Device, String> {
+    fn standalone_video_device(check: &str) -> Option<ID3D11Device> {
         unsafe {
             let mut device = None;
             // A standalone hardware device: no monitor, DXGI output or duplication.
-            D3D11CreateDevice(
+            let created = D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
@@ -765,20 +766,55 @@ mod tests {
                 Some(&mut device),
                 None,
                 None,
-            )
-            .map_err(err("Direct3D"))?;
-            device.ok_or_else(|| "Direct3D: нет устройства".into())
+            );
+            if let Err(e) = created {
+                if matches!(e.code(), DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE) {
+                    eprintln!("{check} skipped: hardware video device unsupported: {e}");
+                    return None;
+                }
+                panic!("{check}: D3D11CreateDevice failed: {e}");
+            }
+            let device = device.expect("D3D11CreateDevice returned no device");
+
+            // Virtual adapters can accept VIDEO_SUPPORT while omitting the
+            // interfaces the converter actually uses. Only skip at this
+            // capability check, not when conversion or encoding fails.
+            if !has_video_interface(
+                check,
+                "ID3D11VideoDevice",
+                device.cast::<ID3D11VideoDevice>().map(drop),
+            ) {
+                return None;
+            }
+            let ctx = device
+                .GetImmediateContext()
+                .expect("D3D11 immediate context");
+            if !has_video_interface(
+                check,
+                "ID3D11VideoContext",
+                ctx.cast::<ID3D11VideoContext>().map(drop),
+            ) {
+                return None;
+            }
+            Some(device)
+        }
+    }
+
+    fn has_video_interface(check: &str, name: &str, result: windows::core::Result<()>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(e) if e.code() == E_NOINTERFACE => {
+                eprintln!("{check} skipped: adapter does not support {name}: {e}");
+                false
+            }
+            Err(e) => panic!("{check}: QueryInterface for {name} failed: {e}"),
         }
     }
 
     #[test]
     fn synthetic_memory_probe_encodes_gpu_frames() {
-        let device = match standalone_video_device() {
-            Ok(device) => device,
-            Err(e) => {
-                eprintln!("GPU memory probe check skipped: cannot create a video device: {e}");
-                return;
-            }
+        let Some(device) = standalone_video_device("GPU memory probe check") else {
+            return;
         };
         mf::com_init();
         probe_on_device(
@@ -796,25 +832,15 @@ mod tests {
 
     #[test]
     fn synthetic_nv12_pool_recycles_only_released_surfaces() {
-        let device = match standalone_video_device() {
-            Ok(device) => device,
-            Err(e) => {
-                eprintln!("GPU pool check skipped: cannot create a video device: {e}");
-                return;
-            }
+        let Some(device) = standalone_video_device("GPU pool check") else {
+            return;
         };
         unsafe {
             mf::com_init();
             let manager = device_manager(&device).expect("DXGI manager");
             const SIZE: u32 = 128;
-            let conv =
-                match Converter::new_with_manager(&device, SIZE, SIZE, SIZE, SIZE, 30, &manager) {
-                    Ok(conv) => conv,
-                    Err(e) => {
-                        eprintln!("GPU pool check skipped: cannot create an NV12 converter: {e}");
-                        return;
-                    }
-                };
+            let conv = Converter::new_with_manager(&device, SIZE, SIZE, SIZE, SIZE, 30, &manager)
+                .expect("create synthetic NV12 converter");
             let src = texture(
                 &device,
                 SIZE,
