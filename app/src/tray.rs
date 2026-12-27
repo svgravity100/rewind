@@ -107,11 +107,14 @@ pub fn install(ctrl: Arc<Controller>, hwnd: isize) -> bool {
     let ids = [open.id().clone(), save.id().clone(), toggle.id().clone(), cross.id().clone(), folder.id().clone(), quit.id().clone()];
 
     let recording = ctrl.pipeline.lock().unwrap().is_some();
+    let Some(image) = icon(recording) else {
+        return false;
+    };
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip(tooltip(recording))
-        .with_icon(icon(recording))
+        .with_icon(image)
         .build();
     let tray = match tray {
         Ok(tray) => tray,
@@ -154,10 +157,13 @@ pub fn refresh(recording: bool) {
     TRAY.with(|t| {
         if let Some((tray, shown)) = t.borrow_mut().as_mut() {
             if *shown != recording {
-                *shown = recording;
-                let _ = tray.set_icon(Some(icon(recording)));
-                let _ = tray.set_tooltip(Some(tooltip(recording)));
+                if let Some(image) = icon(recording) {
+                    if tray.set_icon(Some(image)).is_ok() {
+                        *shown = recording;
+                    }
+                }
             }
+            let _ = tray.set_tooltip(Some(tooltip(recording)));
         }
     });
 }
@@ -177,9 +183,22 @@ fn tooltip(recording: bool) -> &'static str {
 }
 
 /// The app icon; the dot is red while recording.
-fn icon(recording: bool) -> Icon {
+fn icon(recording: bool) -> Option<Icon> {
     let dot = if recording { crate::icon::DOT_REC } else { crate::icon::DOT_IDLE };
-    Icon::from_rgba(crate::icon::render(32, dot), 32, 32).expect("tray icon")
+    icon_from_rgba(crate::icon::render(32, dot))
+        .inspect_err(|e| crate::error_log::record("tray", &format!("Ошибка значка: {e}")))
+        .ok()
+}
+
+fn icon_from_rgba(pixels: Vec<u8>) -> Result<Icon, tray_icon::BadIcon> {
+    Icon::from_rgba(pixels, 32, 32)
+}
+
+#[test]
+fn icon_creation_failure_does_not_abort_window_startup() {
+    let image = icon_from_rgba(vec![0; 3]);
+    assert!(image.is_err());
+    assert!(show_at_start(true, image.is_ok()));
 }
 
 #[test]
