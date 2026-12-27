@@ -7,9 +7,10 @@
 
 use crate::capture::{self, Capturer, Pointer};
 use crate::mf::{self, Mf};
+use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use windows::core::Interface;
-use windows::Win32::Foundation::BOOL;
+use windows::Win32::Foundation::{BOOL, E_INVALIDARG, E_POINTER};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -37,6 +38,66 @@ pub unsafe fn device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManag
     Ok(m)
 }
 
+// Start small; a busy encoder may hold several samples. Beyond the cap use
+// the original one-shot allocation instead of waiting for the encoder.
+const POOL_INITIAL: u32 = 2;
+const POOL_MAX: u32 = 8;
+
+unsafe fn nv12_pool(
+    manager: &IMFDXGIDeviceManager,
+    w: u32,
+    h: u32,
+    fps: u32,
+    bind: u32,
+) -> windows::core::Result<IMFVideoSampleAllocatorEx> {
+    let mut raw = std::ptr::null_mut();
+    MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
+    if raw.is_null() {
+        return Err(E_POINTER.into());
+    }
+    let pool = IMFVideoSampleAllocatorEx::from_raw(raw);
+    pool.SetDirectXManager(manager)?;
+
+    let mut attrs = None;
+    MFCreateAttributes(&mut attrs, 3)?;
+    let attrs = attrs.ok_or(E_POINTER)?;
+    attrs.SetUINT32(&MF_SA_BUFFERS_PER_SAMPLE, 1)?;
+    attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, bind)?;
+    attrs.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
+
+    // Same NV12 input layout and cadence as the encoder's media type.
+    let t = MFCreateMediaType()?;
+    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+    t.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(w) << 32) | u64::from(h))?;
+    t.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(fps) << 32) | 1)?;
+    t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
+    t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+    t.SetUINT32(&MF_MT_DEFAULT_STRIDE, w)?;
+    t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+    pool.InitializeSampleAllocatorEx(POOL_INITIAL, POOL_MAX, &attrs, &t)?;
+    Ok(pool)
+}
+
+fn pooled_or_fresh<P, T>(
+    pool: &RefCell<Option<P>>,
+    pooled: impl FnOnce(&P) -> windows::core::Result<T>,
+    fresh: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let result = pool.borrow().as_ref().map(pooled);
+    match result {
+        Some(Ok(frame)) => return Ok(frame),
+        Some(Err(e)) if e.code() != MF_E_SAMPLEALLOCATOR_EMPTY => {
+            // The allocator, surface, or output view is incompatible. Do not
+            // repeatedly probe it on subsequent frames. Outstanding samples
+            // still own their buffers, and nothing here can reuse them.
+            pool.borrow_mut().take();
+        }
+        _ => {}
+    }
+    fresh()
+}
+
 pub struct Converter {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -49,6 +110,7 @@ pub struct Converter {
     out_w: u32,
     out_h: u32,
     out_bind: u32,
+    pool: RefCell<Option<IMFVideoSampleAllocatorEx>>,
     /// Copy of the screen with the pointer drawn in.
     composed: ID3D11Texture2D,
     /// CPU-readable square for the area under the pointer.
@@ -61,12 +123,24 @@ pub struct Converter {
 }
 
 impl Converter {
-    pub fn new(device: &ID3D11Device, in_w: u32, in_h: u32, out_w: u32, out_h: u32, fps: u32) -> Result<Self, String> {
+    /// Reuse the encoder's DXGI manager. It must already be set to `device`.
+    pub fn new_with_manager(
+        device: &ID3D11Device,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        manager: &IMFDXGIDeviceManager,
+    ) -> Result<Self, String> {
         unsafe {
             let ctx = device.GetImmediateContext().map_err(err("Direct3D"))?;
             let vdev: ID3D11VideoDevice = device.cast().map_err(err("Видеопроцессор"))?;
             let vctx: ID3D11VideoContext = ctx.cast().map_err(err("Видеопроцессор"))?;
-            let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
+            let rate = DXGI_RATIONAL {
+                Numerator: fps,
+                Denominator: 1,
+            };
             let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: rate,
@@ -97,6 +171,7 @@ impl Converter {
             } else {
                 rt
             };
+            let pool = nv12_pool(manager, out_w, out_h, fps, out_bind).ok();
             Ok(Self {
                 device: device.clone(),
                 ctx,
@@ -109,6 +184,7 @@ impl Converter {
                 out_w,
                 out_h,
                 out_bind,
+                pool: RefCell::new(pool),
                 composed,
                 patch: None,
                 patch_px: Vec::new(),
@@ -187,46 +263,143 @@ impl Converter {
     /// Scale and convert to NV12 on the video card; the result is ready for the encoder.
     pub fn convert(&self, src: &ID3D11Texture2D) -> Result<Mf<IMFSample>, String> {
         unsafe {
-            let out = texture(&self.device, self.out_w, self.out_h, DXGI_FORMAT_NV12, self.out_bind)?;
             let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
             };
             let mut iv = None;
-            self.vdev.CreateVideoProcessorInputView(src, &self.en, &ivd, Some(&mut iv)).map_err(err("Видеопроцессор"))?;
-            let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
-            };
-            let mut ov = None;
-            self.vdev.CreateVideoProcessorOutputView(&out, &self.en, &ovd, Some(&mut ov)).map_err(err("Видеопроцессор"))?;
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: BOOL::from(true),
-                OutputIndex: 0,
-                InputFrameOrField: 0,
-                PastFrames: 0,
-                FutureFrames: 0,
-                ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: ManuallyDrop::new(iv),
-                ppFutureSurfaces: std::ptr::null_mut(),
-                ppPastSurfacesRight: std::ptr::null_mut(),
-                pInputSurfaceRight: ManuallyDrop::new(None),
-                ppFutureSurfacesRight: std::ptr::null_mut(),
-            };
-            let r = self.vctx.VideoProcessorBlt(&self.vp, ov.as_ref(), 0, std::slice::from_ref(&stream));
-            ManuallyDrop::drop(&mut stream.pInputSurface);
-            r.map_err(err("Видеопроцессор"))?;
-            let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &out, 0, false).map_err(err("Кадр"))?;
-            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-                if let Ok(n) = b2.GetContiguousLength() {
-                    let _ = buf.SetCurrentLength(n);
-                }
-            }
-            let s = MFCreateSample().map_err(err("Кадр"))?;
-            s.AddBuffer(&buf).map_err(err("Кадр"))?;
-            Ok(Mf(s))
+            self.vdev
+                .CreateVideoProcessorInputView(src, &self.en, &ivd, Some(&mut iv))
+                .map_err(err("Видеопроцессор"))?;
+            let iv = iv.ok_or("Видеопроцессор: нет входа")?;
+            pooled_or_fresh(
+                &self.pool,
+                |pool| self.convert_pooled(pool, &iv),
+                || self.convert_fresh(&iv),
+            )
         }
+    }
+
+    unsafe fn convert_pooled(
+        &self,
+        pool: &IMFVideoSampleAllocatorEx,
+        iv: &ID3D11VideoProcessorInputView,
+    ) -> windows::core::Result<Mf<IMFSample>> {
+        let sample = pool.AllocateSample()?;
+        if sample.GetBufferCount()? != 1 {
+            return Err(E_INVALIDARG.into());
+        }
+        let buf = sample.GetBufferByIndex(0)?;
+        let dxgi = buf.cast::<IMFDXGIBuffer>()?;
+        let slice = dxgi.GetSubresourceIndex()?;
+        let mut raw = std::ptr::null_mut();
+        dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+        if raw.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let out = ID3D11Texture2D::from_raw(raw);
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        out.GetDesc(&mut d);
+        if d.Format != DXGI_FORMAT_NV12
+            || d.Width != self.out_w
+            || d.Height != self.out_h
+            || d.MipLevels != 1
+            || slice >= d.ArraySize
+            || d.SampleDesc.Count != 1
+            || d.BindFlags & self.out_bind != self.out_bind
+            || d.Usage != D3D11_USAGE_DEFAULT
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        let len = buf.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+        buf.SetCurrentLength(len)?;
+        self.blit(iv, &out, d.ArraySize > 1, slice)?;
+
+        // Return the allocator's original tracked sample, not a new sample
+        // wrapping its texture. MF recycles the slot only after downstream
+        // releases the sample, including when WriteSample queues it.
+        Ok(Mf(sample))
+    }
+
+    unsafe fn blit(
+        &self,
+        iv: &ID3D11VideoProcessorInputView,
+        out: &ID3D11Texture2D,
+        array: bool,
+        slice: u32,
+    ) -> windows::core::Result<()> {
+        let ovd = if array {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2DArray: D3D11_TEX2D_ARRAY_VPOV {
+                        MipSlice: 0,
+                        FirstArraySlice: slice,
+                        ArraySize: 1,
+                    },
+                },
+            }
+        } else {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            }
+        };
+        let mut ov = None;
+        self.vdev
+            .CreateVideoProcessorOutputView(out, &self.en, &ovd, Some(&mut ov))?;
+        let ov = ov.ok_or(E_POINTER)?;
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: BOOL::from(true),
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: ManuallyDrop::new(Some(iv.clone())),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ppPastSurfacesRight: std::ptr::null_mut(),
+            pInputSurfaceRight: ManuallyDrop::new(None),
+            ppFutureSurfacesRight: std::ptr::null_mut(),
+        };
+        let r = self
+            .vctx
+            .VideoProcessorBlt(&self.vp, &ov, 0, std::slice::from_ref(&stream));
+        ManuallyDrop::drop(&mut stream.pInputSurface);
+        r
+    }
+
+    unsafe fn convert_fresh(
+        &self,
+        iv: &ID3D11VideoProcessorInputView,
+    ) -> Result<Mf<IMFSample>, String> {
+        let out = texture(
+            &self.device,
+            self.out_w,
+            self.out_h,
+            DXGI_FORMAT_NV12,
+            self.out_bind,
+        )?;
+        self.blit(iv, &out, false, 0)
+            .map_err(err("Видеопроцессор"))?;
+        let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &out, 0, false)
+            .map_err(err("Кадр"))?;
+        if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+            if let Ok(n) = b2.GetContiguousLength() {
+                let _ = buf.SetCurrentLength(n);
+            }
+        }
+        let s = MFCreateSample().map_err(err("Кадр"))?;
+        s.AddBuffer(&buf).map_err(err("Кадр"))?;
+        Ok(Mf(s))
     }
 }
 
@@ -271,20 +444,46 @@ pub fn color_test(monitor: &crate::capture::MonitorInfo, dir: &std::path::Path) 
     }
     let center = |i: u32| ((i % 3) * (w / 3) + w / 6, (i / 3) * (h / 2) + h / 4);
     // A 16×16 magenta "colour" pointer, put inside the grey block, away from its centre.
-    let pointer = Pointer { visible: true, x: 30, y: 200, kind: 2, w: 16, h: 16, pitch: 64, data: [255u8, 0, 255, 255].repeat(256) };
+    let pointer = Pointer {
+        visible: true,
+        x: 30,
+        y: 200,
+        kind: 2,
+        w: 16,
+        h: 16,
+        pitch: 64,
+        data: [255u8, 0, 255, 255].repeat(256),
+    };
     let _ = std::fs::create_dir_all(dir);
     let fps = 30;
     let bitrate = 8_000_000;
     let cap = Capturer::new(monitor)?;
     let mgr = unsafe { device_manager(cap.device())? };
     let src = unsafe {
-        let t = texture(cap.device(), w, h, DXGI_FORMAT_B8G8R8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32)?;
-        cap.device().GetImmediateContext().map_err(err("Direct3D"))?.UpdateSubresource(&t, 0, None, px.as_ptr() as *const _, w * 4, 0);
+        let t = texture(
+            cap.device(),
+            w,
+            h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        )?;
+        cap.device()
+            .GetImmediateContext()
+            .map_err(err("Direct3D"))?
+            .UpdateSubresource(&t, 0, None, px.as_ptr() as *const _, w * 4, 0);
         t
     };
-    let mut conv = Converter::new(cap.device(), w, h, w, h, fps)?;
+    let mut conv = Converter::new_with_manager(cap.device(), w, h, w, h, fps, &mgr)?;
     let gpu_file = dir.join("color-gpu.mp4");
-    let mut v = mf::VideoSegWriter::create_gpu(&gpu_file, w, h, fps, bitrate, crate::settings::Codec::H264, &mgr)?;
+    let mut v = mf::VideoSegWriter::create_gpu(
+        &gpu_file,
+        w,
+        h,
+        fps,
+        bitrate,
+        crate::settings::Codec::H264,
+        &mgr,
+    )?;
     for i in 0..30 {
         let composed = conv.compose(&src, Some(&pointer));
         v.write_sample(&conv.convert(&composed)?.0, i)?;
@@ -314,14 +513,31 @@ pub fn color_test(monitor: &crate::capture::MonitorInfo, dir: &std::path::Path) 
         }
     }
     let hdr_src = unsafe {
-        let t = texture(cap.device(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
-        cap.device().GetImmediateContext().map_err(err("Direct3D"))?.UpdateSubresource(&t, 0, None, fp.as_ptr() as *const _, w * 8, 0);
+        let t = texture(
+            cap.device(),
+            w,
+            h,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        )?;
+        cap.device()
+            .GetImmediateContext()
+            .map_err(err("Direct3D"))?
+            .UpdateSubresource(&t, 0, None, fp.as_ptr() as *const _, w * 8, 0);
         t
     };
-    let mut hconv = Converter::new(cap.device(), w, h, w, h, fps)?;
+    let mut hconv = Converter::new_with_manager(cap.device(), w, h, w, h, fps, &mgr)?;
     hconv.white = white;
     let hdr_file = dir.join("color-hdr.mp4");
-    let mut v = mf::VideoSegWriter::create_gpu(&hdr_file, w, h, fps, bitrate, crate::settings::Codec::H264, &mgr)?;
+    let mut v = mf::VideoSegWriter::create_gpu(
+        &hdr_file,
+        w,
+        h,
+        fps,
+        bitrate,
+        crate::settings::Codec::H264,
+        &mgr,
+    )?;
     for i in 0..30 {
         let composed = hconv.compose(&hdr_src, Some(&pointer));
         v.write_sample(&hconv.convert(&composed)?.0, i)?;
@@ -363,33 +579,330 @@ fn f16_bits(v: f32) -> u16 {
     sign | ((exp as u32) << 10 | ((man + 0x1000) >> 13)) as u16
 }
 
-/// Check the whole GPU path on this PC: capture device, conversion, and the
-/// hardware encoder taking video-card frames (writes a tiny file).
-pub fn probe(monitor: &crate::capture::MonitorInfo, dir: &std::path::Path, w: u32, h: u32, fps: u32, bitrate: u32, codec: crate::settings::Codec) -> Result<(), String> {
-    let cap = Capturer::new(monitor)?;
-    let mgr = unsafe { device_manager(cap.device())? };
-    let conv = Converter::new(cap.device(), monitor.width, monitor.height, w, h, fps)?;
-    let blank = texture(cap.device(), monitor.width, monitor.height, DXGI_FORMAT_B8G8R8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32)?;
-    let _ = std::fs::create_dir_all(dir);
-    let p = dir.join("probe-gpu.mp4");
-    let mut v = mf::VideoSegWriter::create_gpu(&p, w, h, fps, bitrate, codec, &mgr)?;
-    for i in 0..3 {
-        let s = conv.convert(&blank)?;
-        v.write_sample(&s.0, i)?;
+/// Check GPU conversion and hardware encoding on the selected monitor's
+/// adapter using synthetic frames and a temporary MP4 file.
+pub fn probe(
+    monitor: &crate::capture::MonitorInfo,
+    dir: &std::path::Path,
+    w: u32,
+    h: u32,
+    fps: u32,
+    bitrate: u32,
+    codec: crate::settings::Codec,
+) -> Result<(), String> {
+    let (device, _) = capture::create_monitor_device(monitor)?;
+    probe_on_device(
+        &device,
+        (monitor.width, monitor.height),
+        (w, h),
+        fps,
+        bitrate,
+        codec,
+        Some(dir),
+    )
+}
+
+/// Check the GPU-to-memory MP4 path with synthetic frames. No file or
+/// desktop-duplication session is created.
+pub fn probe_memory(
+    monitor: &crate::capture::MonitorInfo,
+    w: u32,
+    h: u32,
+    fps: u32,
+    bitrate: u32,
+    codec: crate::settings::Codec,
+) -> Result<(), String> {
+    let (device, _) = capture::create_monitor_device(monitor)?;
+    probe_on_device(
+        &device,
+        (monitor.width, monitor.height),
+        (w, h),
+        fps,
+        bitrate,
+        codec,
+        None,
+    )
+}
+
+fn probe_on_device(
+    device: &ID3D11Device,
+    (in_w, in_h): (u32, u32),
+    (w, h): (u32, u32),
+    fps: u32,
+    bitrate: u32,
+    codec: crate::settings::Codec,
+    dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let mgr = unsafe { device_manager(device)? };
+    let conv = Converter::new_with_manager(device, in_w, in_h, w, h, fps, &mgr)?;
+    let blank = texture(
+        device,
+        in_w,
+        in_h,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+    )?;
+    unsafe {
+        let ctx = device.GetImmediateContext().map_err(err("Direct3D"))?;
+        let mut view = None;
+        device
+            .CreateRenderTargetView(&blank, None, Some(&mut view))
+            .map_err(err("Тестовый кадр"))?;
+        ctx.ClearRenderTargetView(
+            view.as_ref().ok_or("Тестовый кадр: нет поверхности")?,
+            &[0.0, 0.0, 0.0, 1.0],
+        );
     }
-    let r = v.finish();
-    let ok = std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false);
-    let _ = std::fs::remove_file(&p);
-    r?;
-    if ok {
-        Ok(())
-    } else {
-        Err("пустой файл".into())
+
+    let write = |mut writer: mf::VideoSegWriter| {
+        for i in 0..3 {
+            let sample = conv.convert(&blank)?;
+            writer.write_sample(&sample.0, i)?;
+        }
+        writer.finish()
+    };
+    match dir {
+        None => {
+            let (writer, memory) =
+                mf::VideoSegWriter::create_memory(w, h, fps, bitrate, codec, Some(&mgr))?;
+            write(writer)?;
+            let bytes = memory.bytes()?;
+            if bytes.get(4..8) != Some(b"ftyp") {
+                return Err("нет завершённого MP4 в памяти".into());
+            }
+        }
+        Some(dir) => {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Папка для проверки GPU: {e}"))?;
+            let p = dir.join("probe-gpu.mp4");
+            let writer = mf::VideoSegWriter::create_gpu(&p, w, h, fps, bitrate, codec, &mgr)?;
+            let result = write(writer);
+            let nonempty = std::fs::metadata(&p).is_ok_and(|m| m.len() > 0);
+            let _ = std::fs::remove_file(&p);
+            result?;
+            if !nonempty {
+                return Err("пустой файл".into());
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+
+    #[test]
+    fn monitor_recovery_uses_stable_identity() {
+        capture::tests::assert_monitor_recovery_identity();
+    }
+
+    #[test]
+    fn capture_reopen_fails_closed_after_access_loss() {
+        capture::tests::assert_reopen_requires_known_target();
+    }
+
+    #[test]
+    fn pool_uses_fresh_without_an_allocator() {
+        let pool = RefCell::new(None::<()>);
+        assert_eq!(
+            pooled_or_fresh(&pool, |_| panic!("no pool"), || Ok(42)),
+            Ok(42)
+        );
+    }
+
+    #[test]
+    fn pool_exhaustion_uses_fresh_and_tries_pool_again() {
+        let pool = RefCell::new(Some(()));
+        assert_eq!(
+            pooled_or_fresh(&pool, |_| Err(MF_E_SAMPLEALLOCATOR_EMPTY.into()), || Ok(42)),
+            Ok(42),
+        );
+        assert_eq!(
+            pooled_or_fresh(&pool, |_| Ok(7), || panic!("pool recovered")),
+            Ok(7)
+        );
+    }
+
+    #[test]
+    fn incompatible_pool_opts_out_and_propagates_fresh_error() {
+        let pool = RefCell::new(Some(()));
+        let fresh_calls = Cell::new(0);
+        let result = pooled_or_fresh(
+            &pool,
+            |_| Err(E_INVALIDARG.into()),
+            || {
+                fresh_calls.set(fresh_calls.get() + 1);
+                Err::<(), _>("fresh allocation failed".into())
+            },
+        );
+        assert_eq!(result, Err("fresh allocation failed".into()));
+        assert_eq!(fresh_calls.get(), 1);
+        assert_eq!(
+            pooled_or_fresh(
+                &pool,
+                |_| panic!("unsupported pool shouldn't be retried"),
+                || Ok(42)
+            ),
+            Ok(42),
+        );
+    }
+
+    fn standalone_video_device() -> Result<ID3D11Device, String> {
+        unsafe {
+            let mut device = None;
+            // A standalone hardware device: no monitor, DXGI output or duplication.
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .map_err(err("Direct3D"))?;
+            device.ok_or_else(|| "Direct3D: нет устройства".into())
+        }
+    }
+
+    #[test]
+    fn synthetic_memory_probe_encodes_gpu_frames() {
+        let device = match standalone_video_device() {
+            Ok(device) => device,
+            Err(e) => {
+                eprintln!("GPU memory probe check skipped: cannot create a video device: {e}");
+                return;
+            }
+        };
+        mf::com_init();
+        probe_on_device(
+            &device,
+            (640, 360),
+            (640, 360),
+            30,
+            1_000_000,
+            crate::settings::Codec::H264,
+            None,
+        )
+        .expect("encode and finalize GPU frames in memory");
+        eprintln!("GPU memory probe check: finalized synthetic H.264 MP4 in memory");
+    }
+
+    #[test]
+    fn synthetic_nv12_pool_recycles_only_released_surfaces() {
+        let device = match standalone_video_device() {
+            Ok(device) => device,
+            Err(e) => {
+                eprintln!("GPU pool check skipped: cannot create a video device: {e}");
+                return;
+            }
+        };
+        unsafe {
+            mf::com_init();
+            let manager = device_manager(&device).expect("DXGI manager");
+            const SIZE: u32 = 128;
+            let conv =
+                match Converter::new_with_manager(&device, SIZE, SIZE, SIZE, SIZE, 30, &manager) {
+                    Ok(conv) => conv,
+                    Err(e) => {
+                        eprintln!("GPU pool check skipped: cannot create an NV12 converter: {e}");
+                        return;
+                    }
+                };
+            let src = texture(
+                &device,
+                SIZE,
+                SIZE,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            )
+            .expect("synthetic input texture");
+            let pixels = [0x30u8, 0x70, 0xa0, 0xff].repeat((SIZE * SIZE) as usize);
+            device.GetImmediateContext().unwrap().UpdateSubresource(
+                &src,
+                0,
+                None,
+                pixels.as_ptr().cast(),
+                SIZE * 4,
+                0,
+            );
+            let frame = || {
+                let sample = conv.convert(&src).expect("convert synthetic frame");
+                let dxgi = sample
+                    .0
+                    .GetBufferByIndex(0)
+                    .unwrap()
+                    .cast::<IMFDXGIBuffer>()
+                    .unwrap();
+                let index = dxgi.GetSubresourceIndex().unwrap();
+                let mut raw = std::ptr::null_mut();
+                dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).unwrap();
+                assert!(!raw.is_null());
+                ((ID3D11Texture2D::from_raw(raw), index), sample)
+            };
+            type Surface = (ID3D11Texture2D, u32);
+            let same_slot = |a: &Surface, b: &Surface| a.0.as_raw() == b.0.as_raw() && a.1 == b.1;
+            let (released_slot, producer) = frame();
+            if conv.pool.borrow().is_none() {
+                eprintln!("GPU pool check skipped: MF pool incompatible; fresh synthetic conversion succeeded");
+                return;
+            }
+            // Model a downstream consumer holding its own sample reference.
+            let mut releasable = Mf(producer.0.clone());
+            drop(producer);
+
+            let mut held = Vec::<(Surface, Mf<IMFSample>)>::new();
+            for _ in 1..POOL_MAX {
+                let next = frame();
+                assert!(!same_slot(&next.0, &released_slot));
+                assert!(!held.iter().any(|(slot, _)| same_slot(&next.0, slot)));
+                held.push(next);
+            }
+            assert_eq!(
+                conv.pool
+                    .borrow()
+                    .as_ref()
+                    .expect("pool unexpectedly disabled")
+                    .AllocateSample()
+                    .unwrap_err()
+                    .code(),
+                MF_E_SAMPLEALLOCATOR_EMPTY,
+            );
+            let overflow = frame();
+            assert!(!same_slot(&overflow.0, &released_slot));
+            assert!(!held.iter().any(|(slot, _)| same_slot(&overflow.0, slot)));
+            drop(overflow);
+
+            // Hold COM resource references for identity comparison, but release
+            // just one sample. The MF release callback may run asynchronously.
+            for _ in 0..4 {
+                drop(releasable);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                releasable = loop {
+                    let (slot, sample) = frame();
+                    assert!(!held
+                        .iter()
+                        .any(|(held_slot, _)| same_slot(&slot, held_slot)));
+                    if same_slot(&slot, &released_slot) {
+                        break sample;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "released GPU slot was never reused"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+            }
+            eprintln!("GPU pool check: held slots stayed distinct; the released slot was reused four times");
+        }
+    }
+
     #[test]
     fn half_floats() {
         assert_eq!(super::f16_bits(0.0), 0x0000);

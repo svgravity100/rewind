@@ -8,17 +8,22 @@ mod audio;
 mod autostart;
 mod avi;
 mod capture;
+mod clip_save;
+mod controller;
+mod error_log;
 mod gpu;
 mod hdr;
 mod icon;
-mod controller;
 mod mf;
 mod mp4;
 mod notify;
 mod overlay;
 mod recorder;
+mod recovery;
+mod saves;
 mod settings;
 mod shell;
+mod storage;
 mod tray;
 mod tui;
 mod update;
@@ -49,6 +54,9 @@ static CTRL: OnceLock<Arc<Controller>> = OnceLock::new();
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if update::run_helper(&args) {
+        return;
+    }
     // Hidden self-test: record for N seconds, save the buffer, report, exit.
     if let Some(i) = args.iter().position(|a| a == "--selftest") {
         let secs: u64 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(5);
@@ -123,10 +131,19 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--render") {
-        // Print the three pages as text, without recording or a console UI.
+        // Never enumerate a user's clip library while rendering a sample.
         let (tx, rx) = crossbeam_channel::unbounded::<AppEvent>();
-        let ctrl = Arc::new(Controller::new(Settings::load(), tx));
-        print!("{}", tui::Tui::new(ctrl, rx, Arc::default(), 0).snapshot(110, 28));
+        let demo = std::env::temp_dir().join(format!("rewind-render-{}", std::process::id()));
+        let settings = Settings {
+            output_dir: demo.join("clips"),
+            buffer_dir: Some(demo),
+            ..Settings::default()
+        };
+        let ctrl = Arc::new(Controller::new(settings, tx));
+        print!(
+            "{}",
+            tui::Tui::new(ctrl, rx, Arc::default(), 0).snapshot(110, 28)
+        );
         return;
     }
 
@@ -228,6 +245,7 @@ fn main() {
     let settings = Settings::load();
     let (tx, rx) = crossbeam_channel::unbounded::<AppEvent>();
     let ctrl = Arc::new(Controller::new(settings.clone(), tx));
+    ctrl.scan_recovery();
     let _ = CTRL.set(ctrl.clone());
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(on_console_event), true);
@@ -245,7 +263,11 @@ fn main() {
     let res = tui::Tui::new(ctrl.clone(), rx, failed, hide_hwnd).run();
     QUIT.store(true, Ordering::SeqCst);
     let _ = shell.join();
+    if ctrl.pending_saves() != 0 {
+        eprintln!("Завершаю сохранение клипов…");
+    }
     ctrl.shutdown();
+    update::finish_after_drain();
     if let Err(e) = res {
         eprintln!("Ошибка интерфейса: {e}");
     }

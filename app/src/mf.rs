@@ -3,19 +3,52 @@
 //! copies their compressed frames into one MP4 without re-encoding and
 //! encodes the sound to AAC in one go (so there are no gaps between parts).
 
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 use crate::settings::Codec;
-use std::mem::ManuallyDrop;
 use crossbeam_channel::{Receiver, Sender};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::core::{Interface, GUID, HSTRING};
+use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use windows::core::{Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{
+    CoCreateInstance, IStream, CLSCTX_INPROC_SERVER, STATFLAG_NONAME, STREAM_SEEK_SET,
+};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 
 const HNS: i64 = 10_000_000;
+
+#[test]
+fn memory_mp4_finalizes_on_another_thread() {
+    com_init();
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 360;
+    let (mut writer, memory) =
+        VideoSegWriter::create_memory(WIDTH, HEIGHT, 30, 1_000_000, Codec::H264, None).unwrap();
+    let _ = memory.len();
+    let frame = vec![128u8; (WIDTH * HEIGHT * 3 / 2) as usize];
+    for index in 0..3 {
+        writer.write(&frame, index).unwrap();
+    }
+    let bytes = std::thread::spawn(move || {
+        com_init();
+        writer.finish().unwrap();
+        let len = memory.len();
+        let bytes = memory.bytes().unwrap();
+        assert_eq!(len, bytes.len() as u64);
+        bytes
+    })
+    .join()
+    .unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    assert!(bytes.windows(4).any(|s| s == b"moov"));
+    assert!(bytes.windows(4).any(|s| s == b"mdat"));
+    let segment = crate::mp4::parse(bytes).unwrap();
+    assert_eq!(segment.frames.len(), 3);
+    assert!(segment.frames[0].key);
+}
 
 pub fn startup() -> Result<(), String> {
     static R: OnceLock<Result<(), String>> = OnceLock::new();
@@ -74,7 +107,10 @@ unsafe fn aac_type() -> windows::core::Result<IMFMediaType> {
     Ok(t)
 }
 
-unsafe fn sink_writer(path: &Path, hardware: bool, d3d: Option<&IMFDXGIDeviceManager>) -> windows::core::Result<IMFSinkWriter> {
+unsafe fn sink_writer_attrs(
+    hardware: bool,
+    d3d: Option<&IMFDXGIDeviceManager>,
+) -> windows::core::Result<IMFAttributes> {
     let mut attrs: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut attrs, 4)?;
     let attrs = attrs.unwrap();
@@ -86,6 +122,15 @@ unsafe fn sink_writer(path: &Path, hardware: bool, d3d: Option<&IMFDXGIDeviceMan
         // Frames come as video-card textures (GPU mode).
         attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m)?;
     }
+    Ok(attrs)
+}
+
+unsafe fn sink_writer(
+    path: &Path,
+    hardware: bool,
+    d3d: Option<&IMFDXGIDeviceManager>,
+) -> windows::core::Result<IMFSinkWriter> {
+    let attrs = sink_writer_attrs(hardware, d3d)?;
     MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attrs)
 }
 
@@ -108,6 +153,66 @@ pub struct VideoSegWriter {
     w: IMFSinkWriter,
     stream: u32,
     fps: u32,
+    finalized: Option<Arc<AtomicBool>>,
+}
+
+/// Seekable MP4 storage owned by a Windows memory stream.
+pub struct MemoryVideo {
+    stream: IStream,
+    finalized: Arc<AtomicBool>,
+}
+
+// SAFETY: SHCreateMemStream returns a thread-safe IStream on Windows 8 and
+// later, including all Windows versions supported by this application.
+unsafe impl Send for MemoryVideo {}
+
+impl MemoryVideo {
+    fn size(&self) -> Result<u64, String> {
+        let mut stat = Default::default();
+        unsafe { self.stream.Stat(&mut stat, STATFLAG_NONAME) }
+            .map_err(e("Размер MP4 в памяти"))?;
+        Ok(stat.cbSize)
+    }
+
+    /// Best-effort size of the data written so far; excludes buffered frames.
+    pub fn len(&self) -> u64 {
+        self.size().unwrap_or(0)
+    }
+
+    /// Extract encoded bytes after the corresponding writer finishes successfully.
+    pub fn bytes(self) -> Result<Vec<u8>, String> {
+        if !self.finalized.load(Ordering::Acquire) {
+            return Err("MP4 в памяти ещё не завершён".into());
+        }
+        let len = usize::try_from(self.size()?).map_err(|_| "MP4 в памяти слишком велик")?;
+        let mut bytes = Vec::<u8>::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|x| format!("MP4 в памяти: {x}"))?;
+        unsafe {
+            self.stream
+                .Seek(0, STREAM_SEEK_SET, None)
+                .map_err(e("Чтение MP4 в памяти"))?;
+            while bytes.len() < len {
+                let count = (len - bytes.len()).min(1 << 30) as u32;
+                let mut read = 0;
+                // Read initializes the reported prefix of the spare capacity.
+                self.stream
+                    .Read(
+                        bytes.spare_capacity_mut().as_mut_ptr().cast(),
+                        count,
+                        Some(&mut read),
+                    )
+                    .ok()
+                    .map_err(e("Чтение MP4 в памяти"))?;
+                if read == 0 || read > count {
+                    return Err("Неполный MP4 в памяти".into());
+                }
+                bytes.set_len(bytes.len() + read as usize);
+            }
+        }
+        Ok(bytes)
+    }
 }
 
 // Media Foundation objects are free-threaded; the writer is finalised on a
@@ -115,27 +220,120 @@ pub struct VideoSegWriter {
 unsafe impl Send for VideoSegWriter {}
 
 impl VideoSegWriter {
-    pub fn create(path: &Path, w: u32, h: u32, fps: u32, bitrate: u32, codec: Codec) -> Result<Self, String> {
-        Self::create_with(path, w, h, fps, bitrate, codec, true, None).or_else(|_| Self::create_with(path, w, h, fps, bitrate, codec, false, None))
+    pub fn create(
+        path: &Path,
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        codec: Codec,
+    ) -> Result<Self, String> {
+        Self::create_with(path, w, h, fps, bitrate, codec, true, None)
+            .or_else(|_| Self::create_with(path, w, h, fps, bitrate, codec, false, None))
     }
 
     /// A writer that takes NV12 video-card textures (see `gpu`), hardware encoder only.
-    pub fn create_gpu(path: &Path, w: u32, h: u32, fps: u32, bitrate: u32, codec: Codec, d3d: &IMFDXGIDeviceManager) -> Result<Self, String> {
+    pub fn create_gpu(
+        path: &Path,
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        codec: Codec,
+        d3d: &IMFDXGIDeviceManager,
+    ) -> Result<Self, String> {
         Self::create_with(path, w, h, fps, bitrate, codec, true, Some(d3d))
     }
 
+    /// Call on a COM-initialized thread. With a DXGI manager, accepts GPU NV12 samples; otherwise accepts CPU
+    /// NV12 bytes, trying a hardware encoder before the software encoder.
+    pub fn create_memory(
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        codec: Codec,
+        d3d: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<(Self, MemoryVideo), String> {
+        startup()?;
+        let create = |hardware| unsafe {
+            // The MF adapter derives write access from IStream::Stat. It
+            // treats CreateStreamOnHGlobal as read-only; SHCreateMemStream
+            // exposes a writable stream with the same diskless lifetime.
+            let stream = SHCreateMemStream(None).ok_or("Не удалось создать поток MP4 в памяти")?;
+            let byte_stream =
+                MFCreateMFByteStreamOnStream(&stream).map_err(e("Поток MP4 в памяти"))?;
+            const REQUIRED: u32 = MFBYTESTREAM_IS_WRITABLE | MFBYTESTREAM_IS_SEEKABLE;
+            if byte_stream
+                .GetCapabilities()
+                .map_err(e("Поток MP4 в памяти"))?
+                & REQUIRED
+                != REQUIRED
+            {
+                return Err(
+                    "Поток MP4 в памяти должен поддерживать запись и позиционирование".into(),
+                );
+            }
+            let attrs = sink_writer_attrs(hardware, d3d).map_err(e("Запись MP4 в памяти"))?;
+            let sw = MFCreateSinkWriterFromURL(PCWSTR::null(), &byte_stream, &attrs)
+                .map_err(e("Запись MP4 в памяти"))?;
+            let mut writer = Self::begin(sw, w, h, fps, bitrate, codec)?;
+            let finalized = Arc::new(AtomicBool::new(false));
+            writer.finalized = Some(Arc::clone(&finalized));
+            Ok((writer, MemoryVideo { stream, finalized }))
+        };
+        match create(true) {
+            Err(hardware) if d3d.is_none() => create(false).map_err(|software| {
+                format!("Аппаратный кодировщик: {hardware}; программный: {software}")
+            }),
+            result => result,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn create_with(path: &Path, w: u32, h: u32, fps: u32, bitrate: u32, codec: Codec, hw: bool, d3d: Option<&IMFDXGIDeviceManager>) -> Result<Self, String> {
+    fn create_with(
+        path: &Path,
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        codec: Codec,
+        hw: bool,
+        d3d: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<Self, String> {
         startup()?;
         unsafe {
             let sw = sink_writer(path, hw, d3d).map_err(e("Запись MP4"))?;
+            Self::begin(sw, w, h, fps, bitrate, codec)
+        }
+    }
+
+    fn begin(
+        sw: IMFSinkWriter,
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        codec: Codec,
+    ) -> Result<Self, String> {
+        unsafe {
             let (subtype, profile, name) = match codec {
-                Codec::H264 => (MFVideoFormat_H264, eAVEncH264VProfile_High.0 as u32, "H.264"),
-                Codec::Hevc => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32, "HEVC"),
+                Codec::H264 => (
+                    MFVideoFormat_H264,
+                    eAVEncH264VProfile_High.0 as u32,
+                    "H.264",
+                ),
+                Codec::Hevc => (
+                    MFVideoFormat_HEVC,
+                    eAVEncH265VProfile_Main_420_8.0 as u32,
+                    "HEVC",
+                ),
             };
             let out = video_type(&subtype, w, h, fps).map_err(e(name))?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate).map_err(e(name))?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile).map_err(e(name))?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+                .map_err(e(name))?;
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
+                .map_err(e(name))?;
             let _ = out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps);
             let stream = sw.AddStream(&out).map_err(e("H.264"))?;
             let inp = video_type(&MFVideoFormat_NV12, w, h, fps).map_err(e("NV12"))?;
@@ -147,15 +345,27 @@ impl VideoSegWriter {
             let mut params: Option<IMFAttributes> = None;
             if MFCreateAttributes(&mut params, 3).is_ok() {
                 let p = params.as_ref().unwrap();
-                let _ = p.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+                let _ = p.SetUINT32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                );
                 let _ = p.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate);
-                let _ = p.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, bitrate.saturating_mul(3) / 2);
+                let _ = p.SetUINT32(
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    bitrate.saturating_mul(3) / 2,
+                );
             }
             if sw.SetInputMediaType(stream, &inp, params.as_ref()).is_err() {
-                sw.SetInputMediaType(stream, &inp, None).map_err(e("Кодировщик H.264"))?;
+                sw.SetInputMediaType(stream, &inp, None)
+                    .map_err(e("Вход кодировщика видео"))?;
             }
-            sw.BeginWriting().map_err(e("Кодировщик H.264"))?;
-            Ok(Self { w: sw, stream, fps })
+            sw.BeginWriting().map_err(e("Начало записи MP4"))?;
+            Ok(Self {
+                w: sw,
+                stream,
+                fps,
+                finalized: None,
+            })
         }
     }
 
@@ -201,7 +411,13 @@ impl VideoSegWriter {
     }
 
     pub fn finish(self) -> Result<(), String> {
-        unsafe { self.w.Finalize().map_err(e("Завершение MP4")) }
+        let Self { w, finalized, .. } = self;
+        unsafe { w.Finalize().map_err(e("Завершение MP4"))? };
+        drop(w);
+        if let Some(finalized) = finalized {
+            finalized.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 }
 
@@ -300,13 +516,13 @@ pub struct SegRef {
 fn read_video(
     path: &Path,
     mut f: impl FnMut(IMFSample, i64, bool) -> Result<bool, String>,
-) -> Result<Option<IMFMediaType>, String> {
+) -> Result<IMFMediaType, String> {
     unsafe {
-        let Ok(r) = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) else {
-            return Ok(None);
-        };
+        let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)
+            .map_err(e(&format!("Чтение буфера {}", path.display())))?;
         let vs = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        let _ = r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
+            .map_err(e("Чтение буфера"))?;
         r.SetStreamSelection(vs, true).map_err(e("Чтение буфера"))?;
         let ty = r.GetNativeMediaType(vs, 0).map_err(e("Чтение буфера"))?;
         loop {
@@ -315,6 +531,9 @@ fn read_video(
             let mut s: Option<IMFSample> = None;
             r.ReadSample(vs, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))
                 .map_err(e("Чтение буфера"))?;
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err(format!("Ошибка чтения буфера {}", path.display()));
+            }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;
             }
@@ -324,7 +543,7 @@ fn read_video(
                 break;
             }
         }
-        Ok(Some(ty))
+        Ok(ty)
     }
 }
 
@@ -352,6 +571,8 @@ impl AudioOut {
 
     /// Pass on everything before sample position `limit`, filling gaps with silence.
     fn until(&mut self, limit: u64, sink: &mut SampleSink) -> Result<(), String> {
+        static SILENCE: [u8; (crate::audio::RATE as usize / 10) * 4] =
+            [0; (crate::audio::RATE as usize / 10) * 4];
         while let Some((pos, data)) = self.q.front() {
             let (pos, n) = (*pos, (data.len() / 4) as u64);
             if pos + n <= self.next {
@@ -368,11 +589,11 @@ impl AudioOut {
             }
             while self.next < a {
                 let k = (a - self.next).min(crate::audio::RATE as u64 / 10);
-                self.put(&vec![0u8; (k * 4) as usize], self.next, sink)?;
+                self.put(&SILENCE[..(k * 4) as usize], self.next, sink)?;
                 self.next += k;
             }
-            let chunk = data[((a - pos) * 4) as usize..((b - pos) * 4) as usize].to_vec();
-            self.put(&chunk, a, sink)?;
+            let chunk = &data[((a - pos) * 4) as usize..((b - pos) * 4) as usize];
+            self.put(chunk, a, sink)?;
             self.next = b;
             if b == pos + n {
                 self.q.pop_front();
@@ -468,42 +689,63 @@ fn track_src(spec: &crate::avi::ClipSpec, k: usize) -> TrackSrc {
 }
 
 fn to_pcm(acc: &[f32]) -> Vec<u8> {
-    acc.iter().flat_map(|v| (v.round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()).collect()
+    acc.iter()
+        .flat_map(|v| (v.round().clamp(-32768.0, 32767.0) as i16).to_le_bytes())
+        .collect()
 }
 
 /// The sound blocks (position, PCM) of one clip track in a buffer file.
-fn track_blocks(path: &Path, src: &TrackSrc, out: &mut dyn FnMut(u64, Vec<u8>)) -> Result<(), String> {
-    let audio = crate::avi::KIND_AUDIO;
+fn track_blocks(
+    path: &Path,
+    src: &TrackSrc,
+    out: &mut dyn FnMut(u64, Vec<u8>),
+) -> Result<(), String> {
+    use crate::avi::{KIND_AUDIO, KIND_CHAT_IN_GAME};
+    let unflag = |kind| kind & !KIND_CHAT_IN_GAME;
     match src {
-        TrackSrc::Stored(t) => crate::avi::for_each_record(path, |kd, pos, data| {
-            if kd == audio + t {
-                out(pos, data.to_vec());
-            }
-            Ok(())
-        }),
+        TrackSrc::Stored(t) => crate::avi::for_each_owned_record(
+            path,
+            |kd| unflag(kd) == KIND_AUDIO + t,
+            |_, pos, data| {
+                out(pos, data);
+                Ok(())
+            },
+        ),
         TrackSrc::Mix(w) => {
             // The stored tracks are written block by block at the same
             // positions, so blocks with equal positions are added together.
             let mut cur: Option<(u64, Vec<f32>)> = None;
-            let r = crate::avi::for_each_record(path, |kd, pos, data| {
-                let t = kd.wrapping_sub(audio) as usize;
-                if kd < audio || t >= w.len() {
-                    return Ok(());
-                }
-                if cur.as_ref().is_some_and(|c| c.0 != pos || c.1.len() != data.len() / 2) {
-                    let (p, acc) = cur.take().unwrap();
-                    out(p, to_pcm(&acc));
-                }
-                let acc = &mut cur.get_or_insert_with(|| (pos, vec![0.0; data.len() / 2])).1;
-                for (i, s) in data.chunks_exact(2).enumerate() {
-                    acc[i] += i16::from_le_bytes([s[0], s[1]]) as f32 * w[t];
-                }
-                Ok(())
-            });
+            let track = |kind| unflag(kind).checked_sub(KIND_AUDIO).map(usize::from);
+            crate::avi::for_each_owned_record(
+                path,
+                |kd| track(kd).is_some_and(|t| t < w.len()),
+                |kd, pos, data| {
+                    let t = track(kd).unwrap();
+                    if cur
+                        .as_ref()
+                        .is_some_and(|c| c.0 != pos || c.1.len() != data.len() / 2)
+                    {
+                        let (p, acc) = cur.take().unwrap();
+                        out(p, to_pcm(&acc));
+                    }
+                    let acc = &mut cur
+                        .get_or_insert_with(|| (pos, vec![0.0; data.len() / 2]))
+                        .1;
+                    let weight = if kd & KIND_CHAT_IN_GAME != 0 {
+                        0.0
+                    } else {
+                        w[t]
+                    };
+                    for (i, s) in data.chunks_exact(2).enumerate() {
+                        acc[i] += i16::from_le_bytes([s[0], s[1]]) as f32 * weight;
+                    }
+                    Ok(())
+                },
+            )?;
             if let Some((p, acc)) = cur {
                 out(p, to_pcm(&acc));
             }
-            r
+            Ok(())
         }
     }
 }
@@ -591,9 +833,27 @@ enum Audio {
 }
 
 impl Audio {
+    /// The clip can end before the last AAC frame. Still check the remaining
+    /// worker results: an unread result may be a late input I/O error.
+    fn check_remaining(&mut self) -> Result<(), String> {
+        if let Audio::Enc { rx, .. } = self {
+            for r in rx.drain(..) {
+                for result in r {
+                    let _ = result?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Write the sound up to `rel` (clip time) / `pos` (buffer sample position)
     /// through `write(stream, sample)`.
-    unsafe fn until(&mut self, write: &mut dyn FnMut(u32, &IMFSample) -> Result<(), String>, rel: i64, pos: u64) -> Result<(), String> {
+    unsafe fn until(
+        &mut self,
+        write: &mut dyn FnMut(u32, &IMFSample) -> Result<(), String>,
+        rel: i64,
+        pos: u64,
+    ) -> Result<(), String> {
         match self {
             Audio::Pcm { o, idx } => {
                 let idx = *idx;
@@ -714,13 +974,35 @@ pub fn save_mp4(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Res
     if !SEQUENTIAL.load(Ordering::Relaxed) && !NO_COPY.load(Ordering::Relaxed) {
         match save_copy(segs, spec, out) {
             Ok(r) => return Ok(r),
-            Err(x) => {
+            Err(CopyError::Fatal(x)) => return Err(x),
+            Err(CopyError::Fallback(x)) => {
                 eprintln!("fast save failed ({x}), saving through Media Foundation");
-                let _ = std::fs::remove_file(out);
+                if let Err(x) = std::fs::remove_file(out) {
+                    if x.kind() != std::io::ErrorKind::NotFound {
+                        return Err(format!("Очистка клипа MP4: {x}"));
+                    }
+                }
             }
         }
     }
     save_mf(segs, spec, out)
+}
+
+enum CopyError {
+    Fallback(String),
+    Fatal(String),
+}
+
+impl From<String> for CopyError {
+    fn from(err: String) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+fn read_copy_segment(path: &Path) -> Result<crate::mp4::Segment, CopyError> {
+    let data = std::fs::read(path)
+        .map_err(|x| CopyError::Fatal(format!("Чтение буфера {}: {x}", path.display())))?;
+    crate::mp4::parse(data).map_err(CopyError::Fallback)
 }
 
 /// The bytes of a Media Foundation sample.
@@ -737,7 +1019,11 @@ unsafe fn sample_bytes(s: &IMFSample) -> Result<Vec<u8>, String> {
 /// Save by copying: segment files are read whole by a few threads, the
 /// sound is encoded to AAC by the piece threads, and this thread writes
 /// frames and sound in order with `mp4::Writer`.
-fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result<crate::avi::ClipResult, String> {
+fn save_copy(
+    segs: &[SegRef],
+    spec: &crate::avi::ClipSpec,
+    out: &Path,
+) -> Result<crate::avi::ClipResult, CopyError> {
     startup()?;
     com_init();
     let prof = std::env::var_os("RB_PROF").is_some();
@@ -746,11 +1032,13 @@ fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result
     let abs = |slot: u64| slot as i64 * HNS / fps;
     let want_start = spec.from_ms as i64 * 10_000;
     let want_end = spec.to_ms as i64 * 10_000;
-    let segs: Vec<&SegRef> = segs.iter().filter(|s| s.mp4.exists()).collect();
+    let segs: Vec<&SegRef> = segs.iter().collect();
     if segs.is_empty() {
-        return Err("в буфере ещё нет кадров".into());
+        return Err(CopyError::Fatal("в буфере ещё нет кадров".into()));
     }
-    let hns = |seg: &crate::mp4::Segment, f: &crate::mp4::Frame| (f.time as i128 * HNS as i128 / seg.timescale as i128) as i64;
+    let hns = |seg: &crate::mp4::Segment, f: &crate::mp4::Frame| {
+        (f.time as i128 * HNS as i128 / seg.timescale as i128) as i64
+    };
 
     // Start at the last key frame at or before the wanted start; the
     // segments read for this are kept for the writing.
@@ -758,7 +1046,7 @@ fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result
     let mut start: Option<i64> = None;
     let mut first_key: Option<i64> = None;
     for s in &segs {
-        let seg = crate::mp4::read(&s.mp4)?;
+        let seg = read_copy_segment(&s.mp4)?;
         let base = abs(s.base_slot);
         for f in seg.frames.iter().filter(|f| f.key) {
             let t = base + hns(&seg, f);
@@ -773,7 +1061,9 @@ fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result
             break;
         }
     }
-    let start = start.or(first_key).ok_or("в буфере ещё нет ключевых кадров")?;
+    let start = start
+        .or(first_key)
+        .ok_or_else(|| CopyError::Fallback("в буфере ещё нет ключевых кадров".into()))?;
     let (timescale, stsd) = (first[0].timescale, first[0].stsd.clone());
     let to_ts = |t: i64| ((t - start) as i128 * timescale as i128 / HNS as i128) as u64;
 
@@ -781,7 +1071,8 @@ fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result
     let a0 = (start * rate / HNS) as u64;
     let a_end = ((want_end + HNS / fps) * rate / HNS) as u64;
     let ntracks = spec.audio_tracks as usize;
-    let (plan, encoders) = aac_encoders(ntracks, a0, a_end).ok_or("нет кодировщика AAC")?;
+    let (plan, encoders) = aac_encoders(ntracks, a0, a_end)
+        .ok_or_else(|| CopyError::Fallback("нет кодировщика AAC".into()))?;
     let srcs: Vec<TrackSrc> = (0..ntracks).map(|k| track_src(spec, k)).collect();
 
     let mut w = crate::mp4::Writer::create(out).map_err(|x| format!("Файл MP4: {x}"))?;
@@ -797,16 +1088,23 @@ fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result
     let mut t_audio = std::time::Duration::ZERO;
     let n_first = first.len();
     let rest = segs.len() - n_first;
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4).min(rest.max(1));
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 4)
+        .min(rest.max(1));
     let next = AtomicUsize::new(n_first);
-    let slots: Vec<_> = (0..segs.len()).map(|_| crossbeam_channel::bounded::<Result<crate::mp4::Segment, String>>(1)).collect();
+    let slots: Vec<_> = (0..segs.len())
+        .map(|_| crossbeam_channel::bounded::<Result<crate::mp4::Segment, CopyError>>(1))
+        .collect();
     let (ticket_tx, ticket_rx) = crossbeam_channel::unbounded::<()>();
     for _ in 0..workers + 1 {
         let _ = ticket_tx.send(());
     }
     let aac_frame = AAC_FRAME as f64 * HNS as f64 / rate as f64;
-    std::thread::scope(|sc| -> Result<(), String> {
-        for (a, rxs) in audio.iter_mut().zip(spawn_encoders(sc, &plan, encs, &segs, &srcs, fps, a0, a_end)) {
+    std::thread::scope(|sc| -> Result<(), CopyError> {
+        for (a, rxs) in audio.iter_mut().zip(spawn_encoders(
+            sc, &plan, encs, &segs, &srcs, fps, a0, a_end,
+        )) {
             if let Audio::Enc { rx, .. } = a {
                 *rx = rxs;
             }
@@ -817,7 +1115,7 @@ fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result
                 while rx.recv().is_ok() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(s) = segs.get(i) else { break };
-                    let _ = slots[i].0.send(crate::mp4::read(&s.mp4));
+                    let _ = slots[i].0.send(read_copy_segment(&s.mp4));
                 }
             });
         }
@@ -825,24 +1123,32 @@ fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result
         // Owned here: an early return drops it, which stops the readers.
         let ticket_tx = ticket_tx;
         let mut first = first.into_iter();
-        let write_audio = |w: &mut crate::mp4::Writer, i: u32, s: &IMFSample| -> Result<(), String> {
-            let k = (unsafe { s.GetSampleTime() }.unwrap_or(0) as f64 / aac_frame).round() as u64;
-            let data = unsafe { sample_bytes(s) }?;
-            w.write(i as usize, &data, k * AAC_FRAME, true).map_err(|x| format!("Запись клипа: {x}"))
-        };
+        let write_audio =
+            |w: &mut crate::mp4::Writer, i: u32, s: &IMFSample| -> Result<(), String> {
+                let k =
+                    (unsafe { s.GetSampleTime() }.unwrap_or(0) as f64 / aac_frame).round() as u64;
+                let data = unsafe { sample_bytes(s) }?;
+                w.write(i as usize, &data, k * AAC_FRAME, true)
+                    .map_err(|x| format!("Запись клипа: {x}"))
+            };
         for (i, s) in segs.iter().enumerate() {
             let seg = match first.next() {
                 Some(seg) => seg,
                 None => {
                     let tw = std::time::Instant::now();
-                    let seg = slots[i].1.recv().map_err(|_| "сбой чтения буфера".to_string())??;
+                    let seg = slots[i]
+                        .1
+                        .recv()
+                        .map_err(|_| "сбой чтения буфера".to_string())??;
                     t_wait += tw.elapsed();
                     let _ = ticket_tx.send(());
                     seg
                 }
             };
             if seg.timescale != timescale || seg.stsd != stsd {
-                return Err("части буфера записаны с разными настройками".into());
+                return Err(CopyError::Fatal(
+                    "части буфера записаны с разными настройками".into(),
+                ));
             }
             let base = abs(s.base_slot);
             for f in &seg.frames {
@@ -853,26 +1159,45 @@ fn save_copy(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result
                 if t < start {
                     continue;
                 }
-                w.write(v, &seg.data[f.off..f.off + f.size as usize], to_ts(t), f.key).map_err(|x| format!("Запись клипа: {x}"))?;
+                w.write(
+                    v,
+                    &seg.data[f.off..f.off + f.size as usize],
+                    to_ts(t),
+                    f.key,
+                )
+                .map_err(|x| format!("Запись клипа: {x}"))?;
                 frames += 1;
                 last_t = last_t.max(t);
                 // Keep the sound interleaved with the picture.
                 let ta = std::time::Instant::now();
                 for a in audio.iter_mut() {
-                    unsafe { a.until(&mut |i, smp| write_audio(&mut w, i, smp), t - start, (t * rate / HNS) as u64)? };
+                    unsafe {
+                        a.until(
+                            &mut |i, smp| write_audio(&mut w, i, smp),
+                            t - start,
+                            (t * rate / HNS) as u64,
+                        )?
+                    };
                 }
                 t_audio += ta.elapsed();
             }
         }
         let end = last_t + HNS / fps;
         for a in audio.iter_mut() {
-            unsafe { a.until(&mut |i, smp| write_audio(&mut w, i, smp), end - start, (end * rate / HNS) as u64)? };
+            unsafe {
+                a.until(
+                    &mut |i, smp| write_audio(&mut w, i, smp),
+                    end - start,
+                    (end * rate / HNS) as u64,
+                )?
+            };
+            a.check_remaining()?;
         }
         Ok(())
     })?;
     drop(audio);
     if frames == 0 {
-        return Err("в буфере нет кадров для клипа".into());
+        return Err(CopyError::Fatal("в буфере нет кадров для клипа".into()));
     }
     let tf = std::time::Instant::now();
     let bytes = w.finish().map_err(|x| format!("Запись клипа: {x}"))?;
@@ -900,7 +1225,7 @@ fn save_mf(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result<c
     let abs = |slot: u64| slot as i64 * HNS / fps;
     let want_start = spec.from_ms as i64 * 10_000;
     let want_end = spec.to_ms as i64 * 10_000;
-    let segs: Vec<&SegRef> = segs.iter().filter(|s| s.mp4.exists()).collect();
+    let segs: Vec<&SegRef> = segs.iter().collect();
     if segs.is_empty() {
         return Err("в буфере ещё нет кадров".into());
     }
@@ -922,9 +1247,7 @@ fn save_mf(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result<c
             }
             Ok(t <= want_start)
         })?;
-        if video_type.is_none() {
-            video_type = ty;
-        }
+        video_type.get_or_insert(ty);
         if first_key.is_some() {
             break;
         }
@@ -1029,20 +1352,33 @@ fn save_mf(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result<c
                     let ta = std::time::Instant::now();
                     // Keep the sound interleaved with the picture.
                     for a in audio.iter_mut() {
-                        a.until(&mut |i, s| sw.WriteSample(i, s).map_err(e("Звук")), t - start, (t * rate / HNS) as u64)?;
+                        a.until(
+                            &mut |i, s| sw.WriteSample(i, s).map_err(e("Звук")),
+                            t - start,
+                            (t * rate / HNS) as u64,
+                        )?;
                     }
                     t_audio += ta.elapsed();
                 }
             }
             let end = last_t + HNS / fps;
             for a in audio.iter_mut() {
-                a.until(&mut |i, s| sw.WriteSample(i, s).map_err(e("Звук")), end - start, (end * rate / HNS) as u64)?;
+                a.until(
+                    &mut |i, s| sw.WriteSample(i, s).map_err(e("Звук")),
+                    end - start,
+                    (end * rate / HNS) as u64,
+                )?;
+                a.check_remaining()?;
             }
             Ok(())
         })?;
         drop(audio);
+        if frames == 0 {
+            return Err("в буфере нет кадров для клипа".into());
+        }
         let tf = std::time::Instant::now();
         sw.Finalize().map_err(e("Завершение MP4"))?;
+        drop(sw);
         if prof {
             println!(
                 "prof: total {:?}, waiting for readers {t_wait:?}, audio {t_audio:?}, finalize {:?}, readers {workers}, aac threads {}",
@@ -1051,9 +1387,15 @@ fn save_mf(segs: &[SegRef], spec: &crate::avi::ClipSpec, out: &Path) -> Result<c
                 if reader_tracks == 0 { ntracks * plan.len() } else { 0 }
             );
         }
-        let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-        let length_frames = if frames == 0 { 0 } else { ((last_t - start) * fps / HNS) as u64 + 1 };
-        Ok(crate::avi::ClipResult { frames: length_frames, bytes, truncated: false })
+        let bytes = std::fs::metadata(out)
+            .map_err(|x| format!("Размер клипа MP4: {x}"))?
+            .len();
+        let length_frames = ((last_t - start) * fps / HNS) as u64 + 1;
+        Ok(crate::avi::ClipResult {
+            frames: length_frames,
+            bytes,
+            truncated: false,
+        })
     }
 }
 
@@ -1236,7 +1578,7 @@ mod tests {
     #[test]
     fn mix_is_summed_from_stored_tracks() {
         use super::{track_blocks, TrackSrc};
-        use crate::avi::{write_record, KIND_AUDIO};
+        use crate::avi::{write_record, KIND_AUDIO, KIND_CHAT_IN_GAME};
         let path = std::env::temp_dir().join(format!("rewind-mix-test-{}.buf", std::process::id()));
         let block = |v: i16| v.to_le_bytes().repeat(4); // 4 samples
         {
@@ -1244,19 +1586,30 @@ mod tests {
             for pos in [0u64, 4] {
                 // game, chat, mic for each block, as the audio thread writes them
                 write_record(&mut f, KIND_AUDIO, pos, &block(1000)).unwrap();
-                write_record(&mut f, KIND_AUDIO + 1, pos, &block(200)).unwrap();
+                // Per-app sound capture is lost between these two blocks.
+                let chat_kind = (KIND_AUDIO + 1) | if pos == 4 { KIND_CHAT_IN_GAME } else { 0 };
+                write_record(&mut f, chat_kind, pos, &block(200)).unwrap();
                 write_record(&mut f, KIND_AUDIO + 2, pos, &block(30000)).unwrap();
             }
         }
         let mut got = Vec::new();
-        track_blocks(&path, &TrackSrc::Mix(vec![1.0, 1.0, 1.0]), &mut |pos, d| got.push((pos, d))).unwrap();
+        track_blocks(&path, &TrackSrc::Mix(vec![1.0, 1.0, 1.0]), &mut |pos, d| {
+            got.push((pos, d))
+        })
+        .unwrap();
         let mut no_chat = Vec::new();
-        track_blocks(&path, &TrackSrc::Mix(vec![1.0, 0.0, 0.0]), &mut |pos, d| no_chat.push((pos, d))).unwrap();
+        track_blocks(&path, &TrackSrc::Mix(vec![1.0, 0.0, 0.0]), &mut |pos, d| {
+            no_chat.push((pos, d))
+        })
+        .unwrap();
         let mut chat = Vec::new();
-        track_blocks(&path, &TrackSrc::Stored(1), &mut |pos, d| chat.push((pos, d))).unwrap();
+        track_blocks(&path, &TrackSrc::Stored(1), &mut |pos, d| {
+            chat.push((pos, d))
+        })
+        .unwrap();
         let _ = std::fs::remove_file(&path);
-        // 1000 + 200 + 30000 = 31200 (fits); game alone = 1000; stored chat unchanged.
-        assert_eq!(got, vec![(0, block(31200)), (4, block(31200))]);
+        // The marked chat block is omitted only in the mix; legacy weights still apply.
+        assert_eq!(got, vec![(0, block(31200)), (4, block(31000))]);
         assert_eq!(no_chat, vec![(0, block(1000)), (4, block(1000))]);
         assert_eq!(chat, vec![(0, block(200)), (4, block(200))]);
         // Clamped when the sum doesn't fit.

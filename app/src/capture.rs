@@ -1,6 +1,7 @@
 //! Screen capture through DXGI Desktop Duplication (works for windowed and
 //! borderless games and the normal desktop; uses the GPU copy path).
 
+use std::collections::HashMap;
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -19,6 +20,8 @@ pub struct MonitorInfo {
     pub output: u32,
     /// Screen refresh rate in Hz (0 if unknown).
     pub hz: u32,
+    /// Physical target identity, not the current GDI source name or DXGI indices.
+    target_path: Option<String>,
 }
 
 impl MonitorInfo {
@@ -33,6 +36,7 @@ impl MonitorInfo {
 
 pub fn list_monitors() -> Vec<MonitorInfo> {
     let mut out = Vec::new();
+    let targets = display_targets();
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
             return out;
@@ -46,8 +50,11 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
                         let r = desc.DesktopCoordinates;
                         let len = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(32);
                         let hz = refresh_rate(&desc.DeviceName[..len]);
+                        let name = String::from_utf16_lossy(&desc.DeviceName[..len]);
+                        let target_path =
+                            targets.get(&name.to_ascii_uppercase()).cloned().flatten();
                         out.push(MonitorInfo {
-                            name: String::from_utf16_lossy(&desc.DeviceName[..len]),
+                            name,
                             width: (r.right - r.left).unsigned_abs(),
                             height: (r.bottom - r.top).unsigned_abs(),
                             x: r.left,
@@ -55,6 +62,7 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
                             adapter: a,
                             output: o,
                             hz,
+                            target_path,
                         });
                     }
                 }
@@ -64,6 +72,97 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         }
     }
     out
+}
+
+/// Rediscover the selected physical monitor after the D3D device is lost.
+/// A missing or ambiguous identity is not a reason to select another screen.
+pub fn same_monitor(original: &MonitorInfo) -> Option<MonitorInfo> {
+    original.target_path.as_ref()?;
+    find_same_monitor(original, list_monitors())
+}
+
+fn find_same_monitor(original: &MonitorInfo, candidates: Vec<MonitorInfo>) -> Option<MonitorInfo> {
+    let target = original.target_path.as_deref()?;
+    let mut matched = candidates.into_iter().filter(|m| {
+        m.target_path
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(target))
+    });
+    let found = matched.next()?;
+    matched.next().is_none().then_some(found)
+}
+
+fn reopen_matches(
+    monitor: &MonitorInfo,
+    name: &str,
+    attached: bool,
+    target: Option<&str>,
+    require_identity: bool,
+) -> bool {
+    attached
+        && name.eq_ignore_ascii_case(&monitor.name)
+        && match monitor.target_path.as_deref() {
+            Some(expected) => target.is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
+            None => !require_identity,
+        }
+}
+
+fn display_targets() -> HashMap<String, Option<String>> {
+    use windows::Win32::Devices::Display::*;
+
+    fn text(s: &[u16]) -> String {
+        let len = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        String::from_utf16_lossy(&s[..len])
+    }
+
+    unsafe {
+        let (mut np, mut nm) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+            return HashMap::new();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .is_err()
+        {
+            // The topology may be changing. Let the caller's next retry rescan.
+            return HashMap::new();
+        }
+        let mut targets = HashMap::new();
+        for path in &paths[..np as usize] {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 {
+                return HashMap::new();
+            }
+            let name = text(&source.viewGdiDeviceName).to_ascii_uppercase();
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            target.header.adapterId = path.targetInfo.adapterId;
+            target.header.id = path.targetInfo.id;
+            let target_path = (DisplayConfigGetDeviceInfo(&mut target.header) == 0)
+                .then(|| text(&target.monitorDevicePath))
+                .filter(|s| !s.is_empty());
+            // A cloned GDI source can map to multiple physical targets. DXGI
+            // cannot disambiguate them by source name, so do not guess.
+            targets
+                .entry(name)
+                .and_modify(|p| *p = None)
+                .or_insert(target_path);
+        }
+        targets
+    }
 }
 
 /// Whether Windows HDR is on for this screen (the desktop is then composed in
@@ -156,51 +255,84 @@ fn err(what: &str, e: windows::core::Error) -> String {
     format!("{what}: {}", e.message())
 }
 
+/// Create the same adapter device used for capture without opening duplication.
+pub(crate) fn create_monitor_device(
+    monitor: &MonitorInfo,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().map_err(|e| err("DXGI", e))?;
+        let adapter = factory
+            .EnumAdapters1(monitor.adapter)
+            .map_err(|e| err("Видеокарта", e))?;
+        let mut device = None;
+        let mut ctx = None;
+        let create = |flags: D3D11_CREATE_DEVICE_FLAG,
+                      device: &mut Option<ID3D11Device>,
+                      ctx: &mut Option<ID3D11DeviceContext>| {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(device),
+                None,
+                Some(ctx),
+            )
+        };
+        // Video support lets the video card's video processor be used (GPU mode).
+        if create(
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            &mut device,
+            &mut ctx,
+        )
+        .is_err()
+        {
+            create(D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut device, &mut ctx)
+                .map_err(|e| err("Direct3D", e))?;
+        }
+        Ok((
+            device.ok_or("Direct3D: нет устройства")?,
+            ctx.ok_or("Direct3D: нет контекста")?,
+        ))
+    }
+}
+
 impl Capturer {
     pub fn new(monitor: &MonitorInfo) -> Result<Self, String> {
-        unsafe {
-            let factory = CreateDXGIFactory1::<IDXGIFactory1>().map_err(|e| err("DXGI", e))?;
-            let adapter = factory
-                .EnumAdapters1(monitor.adapter)
-                .map_err(|e| err("Видеокарта", e))?;
-            let mut device = None;
-            let mut ctx = None;
-            // Video support lets the video card's video processor be used (GPU mode).
-            let create = |flags: D3D11_CREATE_DEVICE_FLAG, device: &mut Option<ID3D11Device>, ctx: &mut Option<ID3D11DeviceContext>| {
-                D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(device), None, Some(ctx))
-            };
-            if create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, &mut device, &mut ctx).is_err() {
-                create(D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut device, &mut ctx).map_err(|e| err("Direct3D", e))?;
-            }
-            let mut c = Capturer {
-                pointer: Pointer::default(),
-                monitor: monitor.clone(),
-                device: device.ok_or("Direct3D: нет устройства")?,
-                ctx: ctx.ok_or("Direct3D: нет контекста")?,
-                dup: None,
-                staging: None,
-                frame: Vec::new(),
-                latest: None,
-                gpu: false,
-                hdr: false,
-                has_frame: false,
-                width: 0,
-                height: 0,
-            };
-            c.reopen()?;
-            Ok(c)
-        }
+        let (device, ctx) = create_monitor_device(monitor)?;
+        let mut c = Capturer {
+            pointer: Pointer::default(),
+            monitor: monitor.clone(),
+            device,
+            ctx,
+            dup: None,
+            staging: None,
+            frame: Vec::new(),
+            latest: None,
+            gpu: false,
+            hdr: false,
+            has_frame: false,
+            width: 0,
+            height: 0,
+        };
+        c.reopen(false)?;
+        Ok(c)
     }
 
     /// Capture the screen as 16-bit float (HDR). Falls back to 8-bit on failure.
     pub fn set_hdr(&mut self, on: bool) -> Result<(), String> {
+        if self.monitor.target_path.is_none() {
+            return Err("Не удалось подтвердить выбранный монитор для смены режима захвата".into());
+        }
         self.hdr = on;
         self.latest = None;
         self.has_frame = false;
-        let r = self.reopen();
+        let r = self.reopen(true);
         if r.is_err() && on {
             self.hdr = false;
-            self.reopen()?;
+            self.reopen(true)?;
         }
         r
     }
@@ -209,13 +341,23 @@ impl Capturer {
         &self.device
     }
 
+    /// Distinguish device removal/reset from ordinary duplication loss.
+    pub fn device_lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason().is_err() }
+    }
+
     /// GPU mode: the last captured picture (without the pointer).
     pub fn latest(&self) -> Option<&ID3D11Texture2D> {
         self.latest.as_ref()
     }
 
-    fn reopen(&mut self) -> Result<(), String> {
+    fn reopen(&mut self, require_identity: bool) -> Result<(), String> {
         self.dup = None;
+        if require_identity && self.monitor.target_path.is_none() {
+            return Err(
+                "Не удалось подтвердить выбранный монитор для восстановления захвата".into(),
+            );
+        }
         unsafe {
             let factory = CreateDXGIFactory1::<IDXGIFactory1>().map_err(|e| err("DXGI", e))?;
             let adapter = factory
@@ -224,14 +366,50 @@ impl Capturer {
             let output = adapter
                 .EnumOutputs(self.monitor.output)
                 .map_err(|e| err("Экран", e))?;
+            let desc = output.GetDesc().map_err(|e| err("Экран", e))?;
+            let len = desc
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.DeviceName.len());
+            let name = String::from_utf16_lossy(&desc.DeviceName[..len]);
+            let matches = || {
+                let targets = self.monitor.target_path.as_ref().map(|_| display_targets());
+                let target = targets
+                    .as_ref()
+                    .and_then(|ts| ts.get(&name.to_ascii_uppercase()))
+                    .and_then(Option::as_deref);
+                reopen_matches(
+                    &self.monitor,
+                    &name,
+                    desc.AttachedToDesktop.as_bool(),
+                    target,
+                    require_identity,
+                ) && factory.IsCurrent().as_bool()
+            };
+            if !matches() {
+                // Indices can be reused between enumeration and DuplicateOutput.
+                return Err("Выбранный экран больше не соответствует выходу DXGI".into());
+            }
             let output1: IDXGIOutput1 = output.cast().map_err(|e| err("Экран", e))?;
             let dup = if self.hdr {
                 let o5: IDXGIOutput5 = output.cast().map_err(|e| err("Экран", e))?;
-                o5.DuplicateOutput1(&self.device, 0, &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT])
-                    .map_err(|e| err("Захват экрана (HDR)", e))?
+                o5.DuplicateOutput1(
+                    &self.device,
+                    0,
+                    &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT],
+                )
+                .map_err(|e| err("Захват экрана (HDR)", e))?
             } else {
-                output1.DuplicateOutput(&self.device).map_err(|e| err("Захват экрана", e))?
+                output1
+                    .DuplicateOutput(&self.device)
+                    .map_err(|e| err("Захват экрана", e))?
             };
+            // Validate again before we let grab() acquire a frame from this
+            // duplication: the topology can change during DuplicateOutput.
+            if !matches() {
+                return Err("Выбранный экран изменился при открытии выхода DXGI".into());
+            }
             self.dup = Some(dup);
         }
         Ok(())
@@ -240,7 +418,7 @@ impl Capturer {
     /// Try to get a new picture. Ok(true) when `frame` was updated.
     pub fn grab(&mut self, timeout_ms: u32) -> Result<bool, String> {
         if self.dup.is_none() {
-            self.reopen()?;
+            self.reopen(true)?;
         }
         let dup = self.dup.clone().unwrap();
         unsafe {
@@ -250,8 +428,11 @@ impl Capturer {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Ok(false);
                 }
-                if e.code() == DXGI_ERROR_ACCESS_LOST {
-                    // Mode change, UAC prompt, fullscreen switch: reopen next time.
+                if e.code() == DXGI_ERROR_ACCESS_LOST
+                    && self.monitor.target_path.is_some()
+                    && !self.device_lost()
+                {
+                    // Retry only if reopen can verify the physical target.
                     self.dup = None;
                     return Ok(false);
                 }
@@ -488,5 +669,71 @@ fn refresh_rate(device: &[u16]) -> u32 {
         } else {
             0
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn monitor(name: &str, path: Option<&str>, adapter: u32) -> MonitorInfo {
+        MonitorInfo {
+            name: name.into(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            adapter,
+            output: 0,
+            hz: 60,
+            target_path: path.map(str::to_owned),
+        }
+    }
+
+    // Called from gpu::tests so the focused gpu:: Cargo filter runs these too.
+    pub(crate) fn assert_monitor_recovery_identity() {
+        let original = monitor(r"\\.\DISPLAY1", Some(r"\\?\DISPLAY#panel-a"), 0);
+        let impostor = monitor(r"\\.\DISPLAY1", Some(r"\\?\DISPLAY#panel-b"), 0);
+        let moved = monitor(r"\\.\DISPLAY3", Some(r"\\?\display#PANEL-A"), 2);
+        assert_eq!(
+            find_same_monitor(&original, vec![impostor.clone(), moved.clone()]),
+            Some(moved.clone())
+        );
+        assert_eq!(find_same_monitor(&original, vec![impostor]), None);
+        assert_eq!(
+            find_same_monitor(&original, vec![moved.clone(), moved]),
+            None
+        );
+
+        let unknown = monitor(r"\\.\DISPLAY1", None, 0);
+        assert_eq!(find_same_monitor(&unknown, vec![unknown.clone()]), None);
+        assert_eq!(find_same_monitor(&original, vec![unknown]), None);
+    }
+
+    pub(crate) fn assert_reopen_requires_known_target() {
+        let name = r"\\.\DISPLAY1";
+        let path = r"\\?\DISPLAY#panel-a";
+        let known = monitor(name, Some(path), 0);
+        let unknown = monitor(name, None, 0);
+
+        assert!(reopen_matches(&known, name, true, Some(path), true));
+        assert!(!reopen_matches(
+            &known,
+            name,
+            true,
+            Some(r"\\?\DISPLAY#panel-b"),
+            true
+        ));
+        assert!(!reopen_matches(&known, name, true, None, true));
+        assert!(!reopen_matches(&known, name, false, Some(path), true));
+        assert!(!reopen_matches(
+            &known,
+            r"\\.\DISPLAY2",
+            true,
+            Some(path),
+            true
+        ));
+        assert!(reopen_matches(&unknown, name, true, None, false));
+        assert!(!reopen_matches(&unknown, name, true, Some(path), true));
     }
 }

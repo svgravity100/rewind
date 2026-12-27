@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 pub const KIND_VIDEO: u8 = 0;
 pub const KIND_AUDIO: u8 = 1;
+/// This chat block is also present in the game track; omit it only from the mix.
+pub const KIND_CHAT_IN_GAME: u8 = 0x80;
 pub const REC_HEADER: usize = 13;
 
 pub fn write_record(w: &mut impl Write, kind: u8, pos: u64, data: &[u8]) -> io::Result<()> {
@@ -20,41 +22,79 @@ pub fn write_record(w: &mut impl Write, kind: u8, pos: u64, data: &[u8]) -> io::
     w.write_all(data)
 }
 
-struct Reader {
-    r: BufReader<File>,
+struct Reader<R> {
+    r: BufReader<R>,
+    remaining: u64,
 }
 
-impl Reader {
+impl Reader<File> {
     fn open(p: &Path) -> io::Result<Self> {
-        Ok(Self { r: BufReader::with_capacity(1 << 20, File::open(p)?) })
+        Self::new(File::open(p)?)
     }
-    /// Next record header: (kind, pos, len). None at the end (or a torn tail).
-    fn header(&mut self) -> Option<(u8, u64, usize)> {
+}
+
+impl<R: Read + Seek> Reader<R> {
+    fn new(mut r: R) -> io::Result<Self> {
+        let remaining = r.seek(SeekFrom::End(0))?;
+        r.rewind()?;
+        Ok(Self {
+            r: BufReader::with_capacity(1 << 20, r),
+            remaining,
+        })
+    }
+
+    fn check(&self, len: usize) -> io::Result<()> {
+        if len as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "неполная запись буфера",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Next record header: (kind, pos, len). None only at clean EOF.
+    fn header(&mut self) -> io::Result<Option<(u8, u64, usize)>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        self.check(REC_HEADER)?;
         let mut h = [0u8; REC_HEADER];
-        self.r.read_exact(&mut h).ok()?;
+        self.r.read_exact(&mut h)?;
+        self.remaining -= REC_HEADER as u64;
         let pos = u64::from_le_bytes(h[1..9].try_into().unwrap());
         let len = u32::from_le_bytes(h[9..13].try_into().unwrap()) as usize;
-        Some((h[0], pos, len))
+        Ok(Some((h[0], pos, len)))
     }
-    fn skip(&mut self, len: usize) -> bool {
-        self.r.seek_relative(len as i64).is_ok()
+    fn skip(&mut self, len: usize) -> io::Result<()> {
+        self.check(len)?;
+        self.r.seek_relative(len as i64)?;
+        self.remaining -= len as u64;
+        Ok(())
     }
-    fn data(&mut self, len: usize) -> Option<Vec<u8>> {
+    fn data(&mut self, len: usize) -> io::Result<Vec<u8>> {
+        self.check(len)?;
         let mut v = vec![0u8; len];
-        self.r.read_exact(&mut v).ok()?;
-        Some(v)
+        self.r.read_exact(&mut v)?;
+        self.remaining -= len as u64;
+        Ok(v)
     }
 }
 
-/// Call `f(kind, pos, data)` for every record in a buffer file.
-pub fn for_each_record(
+/// Read only selected payloads, handing each directly to the consumer.
+pub(crate) fn for_each_owned_record(
     p: &Path,
-    mut f: impl FnMut(u8, u64, &[u8]) -> Result<(), String>,
+    mut select: impl FnMut(u8) -> bool,
+    mut f: impl FnMut(u8, u64, Vec<u8>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let Ok(mut r) = Reader::open(p) else { return Ok(()) };
-    while let Some((kind, pos, len)) = r.header() {
-        let Some(d) = r.data(len) else { break };
-        f(kind, pos, &d)?;
+    let err = |e| format!("Чтение буфера {}: {e}", p.display());
+    let mut r = Reader::open(p).map_err(err)?;
+    while let Some((kind, pos, len)) = r.header().map_err(err)? {
+        if select(kind) {
+            f(kind, pos, r.data(len).map_err(err)?)?;
+        } else {
+            r.skip(len).map_err(err)?;
+        }
     }
     Ok(())
 }
@@ -82,6 +122,8 @@ pub struct ClipResult {
 const MAX_MOVI: u64 = 3_900_000_000;
 const AUDIO_BLOCK: u32 = 4; // 16-bit stereo
 const AUDIO_RATE: u64 = crate::audio::RATE as u64;
+static SILENCE: [u8; (AUDIO_RATE as usize / 10) * AUDIO_BLOCK as usize] =
+    [0; (AUDIO_RATE as usize / 10) * AUDIO_BLOCK as usize];
 
 fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(8 + data.len() + 1);
@@ -266,8 +308,8 @@ pub fn assemble(segments: &[PathBuf], spec: &ClipSpec, out: &Path) -> io::Result
     let mut first_in: Option<u64> = None;
     let mut last_slot: Option<u64> = None;
     for p in segments {
-        let Ok(mut r) = Reader::open(p) else { continue };
-        while let Some((kind, pos, len)) = r.header() {
+        let mut r = Reader::open(p)?;
+        while let Some((kind, pos, len)) = r.header()? {
             if kind == KIND_VIDEO {
                 if pos <= want_start {
                     has_before = true;
@@ -278,9 +320,7 @@ pub fn assemble(segments: &[PathBuf], spec: &ClipSpec, out: &Path) -> io::Result
                     last_slot = Some(last_slot.map_or(pos, |l: u64| l.max(pos)));
                 }
             }
-            if !r.skip(len) {
-                break;
-            }
+            r.skip(len)?;
         }
     }
     let start_slot = if has_before {
@@ -326,8 +366,7 @@ pub fn assemble(segments: &[PathBuf], spec: &ClipSpec, out: &Path) -> io::Result
             return Ok(());
         }
         while *next_slot < slot {
-            let fill = prev.as_ref().unwrap_or(&data).clone();
-            mw.put(b"00dc", &fill)?;
+            mw.put(b"00dc", prev.as_ref().unwrap_or(&data))?;
             *next_slot += 1;
             *frames += 1;
         }
@@ -339,20 +378,20 @@ pub fn assemble(segments: &[PathBuf], spec: &ClipSpec, out: &Path) -> io::Result
     };
 
     for p in segments {
-        let Ok(mut r) = Reader::open(p) else { continue };
-        while let Some((kind, pos, len)) = r.header() {
+        let mut r = Reader::open(p)?;
+        while let Some((kind, pos, len)) = r.header()? {
             match kind {
                 KIND_VIDEO if pos < start_slot => {
                     let newer = last_frame.as_ref().map_or(true, |(s, _)| pos >= *s);
                     if newer {
-                        let Some(d) = r.data(len) else { break };
+                        let d = r.data(len)?;
                         last_frame = Some((pos, d));
-                    } else if !r.skip(len) {
-                        break;
+                    } else {
+                        r.skip(len)?;
                     }
                 }
                 KIND_VIDEO if pos <= end_slot => {
-                    let Some(d) = r.data(len) else { break };
+                    let d = r.data(len)?;
                     if prev.is_none() && pending.is_empty() {
                         if let Some((_, lf)) = last_frame.take() {
                             if pos > start_slot {
@@ -367,7 +406,7 @@ pub fn assemble(segments: &[PathBuf], spec: &ClipSpec, out: &Path) -> io::Result
                     }
                 }
                 KIND_AUDIO if spec.audio_tracks > 0 => {
-                    let Some(d) = r.data(len) else { break };
+                    let d = r.data(len)?;
                     let n = (d.len() / 4) as u64;
                     let (s, e) = (pos.max(a_next), (pos + n).min(a_end));
                     if e > s {
@@ -376,7 +415,7 @@ pub fn assemble(segments: &[PathBuf], spec: &ClipSpec, out: &Path) -> io::Result
                             let mut gap = s - a_next;
                             while gap > 0 {
                                 let k = gap.min(AUDIO_RATE / 10);
-                                mw.put(b"01wb", &vec![0u8; (k * 4) as usize])?;
+                                mw.put(b"01wb", &SILENCE[..(k * 4) as usize])?;
                                 gap -= k;
                             }
                         }
@@ -387,9 +426,7 @@ pub fn assemble(segments: &[PathBuf], spec: &ClipSpec, out: &Path) -> io::Result
                     }
                 }
                 _ => {
-                    if !r.skip(len) {
-                        break;
-                    }
+                    r.skip(len)?;
                 }
             }
         }
@@ -446,4 +483,20 @@ pub fn avi_duration(p: &Path) -> Option<f64> {
     let us = u32::from_le_bytes(h[32..36].try_into().ok()?) as f64;
     let frames = u32::from_le_bytes(h[48..52].try_into().ok()?) as f64;
     Some(us * frames / 1e6)
+}
+
+#[test]
+fn torn_record_is_an_error_even_when_skipped() {
+    let mut r = Reader::new(io::Cursor::new([0u8; REC_HEADER - 1])).unwrap();
+    assert_eq!(r.header().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+
+    let mut raw = Vec::new();
+    write_record(&mut raw, KIND_AUDIO, 0, &[1, 2, 3, 4]).unwrap();
+    raw.pop();
+    let mut r = Reader::new(io::Cursor::new(raw)).unwrap();
+    let (_, _, len) = r.header().unwrap().unwrap();
+    assert_eq!(
+        r.skip(len).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
 }

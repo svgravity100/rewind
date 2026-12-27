@@ -129,11 +129,11 @@ fn spawn_source(target: Target) -> Source {
                 }
                 if raw.len() >= 4 {
                     let n = raw.len() / 4 * 4;
-                    let bytes: Vec<u8> = raw.drain(..n).collect();
                     let mut g = q2.lock().unwrap();
-                    for c in bytes.chunks_exact(4) {
+                    for c in raw.make_contiguous()[..n].chunks_exact(4) {
                         g.push_back(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
                     }
+                    raw.drain(..n);
                 }
             }
             let _ = client.stop_stream();
@@ -204,12 +204,21 @@ fn take(q: &Queue, n: usize, out: &mut [f32], peak: &mut f32) {
     }
 }
 
-fn to_i16(samples: &[f32]) -> Vec<u8> {
+fn pcm_bytes(samples: impl ExactSizeIterator<Item = f32>) -> Vec<u8> {
     let mut b = Vec::with_capacity(samples.len() * 2);
     for s in samples {
         b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
     }
     b
+}
+
+fn to_i16(samples: &[f32]) -> Vec<u8> {
+    pcm_bytes(samples.iter().copied())
+}
+
+fn mix_to_i16(game: &[f32], chat: &[f32], mic: &[f32], chat_in_game: bool) -> Vec<u8> {
+    let cw = if chat_in_game { 0.0 } else { 1.0 };
+    pcm_bytes((0..game.len()).map(|k| game[k] + chat[k] * cw + mic[k]))
 }
 
 fn reset_samples(buffer: &mut Vec<f32>, frames: usize) {
@@ -311,18 +320,43 @@ pub fn run(cfg: AudioConfig, stop: Arc<AtomicBool>, tx: Sender<WriterMsg>, t0: I
                 Track::Game => to_i16(&g),
                 Track::Chat => to_i16(&c),
                 Track::Mic => to_i16(&m),
-                Track::Mix => {
-                    // In fallback the game track already contains the chat.
-                    let cw = if game_fallback { 0.0 } else { 1.0 };
-                    let mix: Vec<f32> = (0..n * 2).map(|k| g[k] + c[k] * cw + m[k]).collect();
-                    to_i16(&mix)
-                }
+                Track::Mix => mix_to_i16(&g, &c, &m, game_fallback),
             };
-            if tx.send(WriterMsg::Audio { track: i as u8, pos: start, data }).is_err() {
+            let track = if *t == Track::Chat && game_fallback {
+                i as u8 | crate::avi::KIND_CHAT_IN_GAME
+            } else {
+                i as u8
+            };
+            if tx
+                .send(WriterMsg::Audio {
+                    track,
+                    pos: start,
+                    data,
+                })
+                .is_err()
+            {
                 return;
             }
         }
         emitted = Some(target);
+    }
+}
+
+#[test]
+fn mix_pcm_matches_clipping_and_chat_fallback() {
+    let game = [0.75, -0.75, 0.125, -0.125, 0.0, 0.25];
+    let chat = [0.75, -0.75, 0.25, -0.25, 0.5, 0.0];
+    let mic = [0.0, 0.0, 0.125, -0.125, 0.0, -0.25];
+    for fallback in [false, true] {
+        let weight = if fallback { 0.0 } else { 1.0 };
+        let reference: Vec<f32> = (0..game.len())
+            .map(|k| game[k] + chat[k] * weight + mic[k])
+            .collect();
+        let pcm = mix_to_i16(&game, &chat, &mic, fallback);
+        assert_eq!(pcm, to_i16(&reference));
+        if !fallback {
+            assert_eq!(&pcm[..4], &[0xff, 0x7f, 0x01, 0x80]);
+        }
     }
 }
 
