@@ -1,4 +1,4 @@
-//! On-screen notice in the top-right corner of the recorded screen ("Клип
+//! On-screen notice in a corner of the recorded screen ("Клип
 //! сохранён · 00:44 · 51 МБ"), like the ShadowPlay overlay. A click-through,
 //! always-on-top window, excluded from capture so it never ends up in a clip.
 //! It fades out after a few seconds.
@@ -6,22 +6,28 @@
 //! `post` can be called from any thread; the window lives on the shell thread.
 
 use crate::capture::MonitorInfo;
-use std::sync::Mutex;
+use crate::settings::{Corner, NoticeMode};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, DIB_RGB_COLORS, FW_BOLD, FW_NORMAL, HDC, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
+    FillRect, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
+    DIB_RGB_COLORS, FW_BOLD, FW_NORMAL, HDC, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 struct Note {
@@ -30,15 +36,148 @@ struct Note {
     ok: bool,
 }
 
-static PENDING: Mutex<Option<Note>> = Mutex::new(None);
+struct Inbox {
+    pending: Option<Note>,
+    earlier_error: Option<Note>,
+    event: Option<Arc<OwnedHandle>>,
+}
+
+impl Inbox {
+    const fn new() -> Self {
+        Self {
+            pending: None,
+            earlier_error: None,
+            event: None,
+        }
+    }
+
+    fn take(&mut self, mode: NoticeMode) -> Option<Note> {
+        let latest = self.pending.take().filter(|note| allowed(mode, note.ok));
+        let error = self
+            .earlier_error
+            .take()
+            .filter(|note| allowed(mode, note.ok));
+        latest.or(error)
+    }
+}
+
+static INBOX: Mutex<Inbox> = Mutex::new(Inbox::new());
+
+/// An auto-reset event shared between the notice producers and the shell's
+/// message wait. It retains a signal posted before the shell starts waiting.
+pub(crate) struct NoticeWake<'a> {
+    inbox: &'a Mutex<Inbox>,
+    event: Arc<OwnedHandle>,
+}
+
+impl NoticeWake<'static> {
+    pub(crate) fn new() -> windows::core::Result<Self> {
+        Self::bind(&INBOX)
+    }
+}
+
+impl<'a> NoticeWake<'a> {
+    fn bind(inbox: &'a Mutex<Inbox>) -> windows::core::Result<Self> {
+        let handle = unsafe { CreateEventW(None, false, false, None)? };
+        let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(handle.0) });
+        inbox.lock().unwrap().event = Some(event.clone());
+        Ok(Self { inbox, event })
+    }
+
+    pub(crate) fn handle(&self) -> HANDLE {
+        HANDLE(self.event.as_raw_handle())
+    }
+}
+
+impl Drop for NoticeWake<'_> {
+    fn drop(&mut self) {
+        let mut inbox = self.inbox.lock().unwrap();
+        if inbox
+            .event
+            .as_ref()
+            .is_some_and(|event| Arc::ptr_eq(event, &self.event))
+        {
+            inbox.event = None;
+        }
+    }
+}
+
+fn enqueue(inbox: &Mutex<Inbox>, note: Note) {
+    let result = {
+        let mut inbox = inbox.lock().unwrap();
+        let ok = note.ok;
+        let replaced = inbox.pending.replace(note);
+        if !ok {
+            inbox.earlier_error = None;
+        } else if let Some(error) = replaced.filter(|note| !note.ok) {
+            // In Errors mode, a later success is not a replacement for an error.
+            inbox.earlier_error = Some(error);
+        }
+        inbox
+            .event
+            .as_ref()
+            .map(|event| unsafe { SetEvent(HANDLE(event.as_raw_handle())) })
+    };
+    if let Some(Err(error)) = result {
+        crate::error_log::record("notice", &format!("Could not signal shell: {error}"));
+    }
+}
 
 /// Show a notice (replaces one still on screen).
 pub fn post(title: impl Into<String>, detail: impl Into<String>, ok: bool) {
-    *PENDING.lock().unwrap() = Some(Note { title: title.into(), detail: detail.into(), ok });
+    let note = Note {
+        title: title.into(),
+        detail: detail.into(),
+        ok,
+    };
+    let diagnostic = (!ok).then(|| format!("{}: {}", note.title, note.detail));
+    enqueue(&INBOX, note);
+    if let Some(diagnostic) = diagnostic {
+        crate::error_log::record("notice", &diagnostic);
+    }
 }
 
-const SHOW_FOR: Duration = Duration::from_millis(3500);
 const FADE: Duration = Duration::from_millis(400);
+const FADE_FRAME: Duration = Duration::from_millis(32);
+
+fn allowed(mode: NoticeMode, ok: bool) -> bool {
+    match mode {
+        NoticeMode::All => true,
+        NoticeMode::Errors => !ok,
+        NoticeMode::Off => false,
+    }
+}
+
+fn position(
+    corner: Corner,
+    (mx, my, mw, mh): (i32, i32, i32, i32),
+    (w, h): (i32, i32),
+    margin: i32,
+) -> (i32, i32) {
+    match corner {
+        Corner::TopRight => (mx + mw - w - margin, my + margin),
+        Corner::TopLeft => (mx + margin, my + margin),
+        Corner::BottomRight => (mx + mw - w - margin, my + mh - h - margin),
+        Corner::BottomLeft => (mx + margin, my + mh - h - margin),
+    }
+}
+
+fn show_for(ms: u32) -> Duration {
+    Duration::from_millis(ms.clamp(1_000, 10_000).into())
+}
+
+/// Opacity and delay until the next visible change; none means expired.
+fn notice_phase(age: Duration, hold: Duration) -> (u8, Option<Duration>) {
+    if age < hold {
+        return (255, Some(hold - age));
+    }
+    let fading = age - hold;
+    if fading >= FADE {
+        return (0, None);
+    }
+    let left = 1.0 - fading.as_secs_f32() / FADE.as_secs_f32();
+    ((left * 255.0) as u8, Some(FADE_FRAME.min(FADE - fading)))
+}
 
 // Theme colours (same as the app window).
 const BG: [u8; 3] = [0x0b, 0x13, 0x08];
@@ -50,8 +189,16 @@ const MUTED: [u8; 3] = [0x9a, 0xb5, 0x84];
 
 pub struct Toast {
     hwnd: Option<HWND>,
-    /// Picture (premultiplied BGRA), size, position, and when it appeared.
-    shown: Option<(Vec<u8>, i32, i32, i32, i32, Instant)>,
+    shown: Option<Shown>,
+}
+
+struct Shown {
+    pixels: Vec<u8>,
+    size: (i32, i32),
+    margin: i32,
+    at: Instant,
+    ok: bool,
+    presented: ((i32, i32), u8),
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -78,43 +225,89 @@ impl Toast {
                 inst,
                 None,
             )
-            .ok()
         };
-        if let Some(h) = hwnd {
-            unsafe {
-                let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        let hwnd = match hwnd {
+            Ok(h) => match unsafe { SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) } {
+                Ok(()) => Some(h),
+                Err(error) => {
+                    // Don't show the overlay if it cannot be excluded from a clip.
+                    crate::error_log::record(
+                        "notice",
+                        &format!("Could not exclude window from capture: {error}"),
+                    );
+                    let _ = unsafe { DestroyWindow(h) };
+                    None
+                }
+            },
+            Err(error) => {
+                crate::error_log::record("notice", &format!("Could not create window: {error}"));
+                None
             }
-        }
+        };
         Self { hwnd, shown: None }
     }
 
-    /// Call often (every ~50 ms): shows new notices, fades and hides old ones.
-    pub fn update(&mut self, monitor: Option<&MonitorInfo>) {
-        let Some(h) = self.hwnd else { return };
-        if let Some(note) = PENDING.lock().unwrap().take() {
+    /// Apply settings and return the next time we need to animate or hide.
+    pub(crate) fn update(
+        &mut self,
+        monitor: Option<&MonitorInfo>,
+        mode: NoticeMode,
+        corner: Corner,
+        ms: u32,
+    ) -> Option<Instant> {
+        let pending = INBOX.lock().unwrap().take(mode);
+        let h = self.hwnd?;
+        let bounds = monitor.map_or((0, 0, 1920, 1080), |m| {
+            (m.x, m.y, m.width as i32, m.height as i32)
+        });
+        let hold = show_for(ms);
+        if let Some(note) = pending {
             let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
             let (px, w, ht) = unsafe { render(&note, scale) };
-            let (mx, my, mw) = monitor.map_or((0, 0, 1920), |m| (m.x, m.y, m.width as i32));
+            let size = (w, ht);
             let margin = (24.0 * scale) as i32;
-            let (x, y) = (mx + mw - w - margin, my + margin);
+            let (x, y) = position(corner, bounds, size, margin);
             unsafe {
                 present(h, x, y, w, ht, &px, 255);
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(
+                    h,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
-            self.shown = Some((px, x, y, w, ht, Instant::now()));
-            return;
+            let at = Instant::now();
+            self.shown = Some(Shown {
+                pixels: px,
+                size,
+                margin,
+                at,
+                ok: note.ok,
+                presented: ((x, y), 255),
+            });
+            return Some(at + hold);
         }
-        let Some((px, x, y, w, ht, at)) = &self.shown else { return };
-        let age = at.elapsed();
-        if age >= SHOW_FOR + FADE {
+        let shown = self.shown.as_mut()?;
+        let now = Instant::now();
+        let (alpha, delay) = notice_phase(now - shown.at, hold);
+        if let Some(delay) = delay.filter(|_| allowed(mode, shown.ok)) {
+            let (x, y) = position(corner, bounds, shown.size, shown.margin);
+            if shown.presented != ((x, y), alpha) {
+                let (w, ht) = shown.size;
+                unsafe { present(h, x, y, w, ht, &shown.pixels, alpha) };
+                shown.presented = ((x, y), alpha);
+            }
+            Some(now + delay)
+        } else {
             unsafe {
                 let _ = ShowWindow(h, SW_HIDE);
             }
             self.shown = None;
-        } else if age > SHOW_FOR {
-            let left = 1.0 - (age - SHOW_FOR).as_secs_f32() / FADE.as_secs_f32();
-            unsafe { present(h, *x, *y, *w, *ht, px, (left.clamp(0.0, 1.0) * 255.0) as u8) };
+            None
         }
     }
 }
@@ -243,7 +436,130 @@ unsafe fn present(h: HWND, x: i32, y: i32, w: i32, ht: i32, px: &[u8], alpha: u8
 }
 
 /// Testing: draw a notice into a PNG (the real window is hidden from capture).
-pub fn render_png(title: &str, detail: &str, ok: bool, path: &std::path::Path) -> Result<(), String> {
-    let (px, w, h) = unsafe { render(&Note { title: title.into(), detail: detail.into(), ok }, GetDpiForSystem() as f32 / 96.0) };
+pub fn render_png(
+    title: &str,
+    detail: &str,
+    ok: bool,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let (px, w, h) = unsafe {
+        render(
+            &Note {
+                title: title.into(),
+                detail: detail.into(),
+                ok,
+            },
+            GetDpiForSystem() as f32 / 96.0,
+        )
+    };
     crate::capture::save_png(&px, w as u32, h as u32, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Corner, NoticeMode};
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    #[test]
+    fn modes_filter_notices() {
+        assert!(allowed(NoticeMode::All, true));
+        assert!(allowed(NoticeMode::All, false));
+        assert!(!allowed(NoticeMode::Errors, true));
+        assert!(allowed(NoticeMode::Errors, false));
+        assert!(!allowed(NoticeMode::Off, true));
+        assert!(!allowed(NoticeMode::Off, false));
+    }
+
+    #[test]
+    fn corners_respect_monitor_origin_size_and_margin() {
+        let bounds = (-1920, -100, 1920, 1080);
+        let size = (340, 70);
+        assert_eq!(position(Corner::TopLeft, bounds, size, 24), (-1896, -76));
+        assert_eq!(position(Corner::TopRight, bounds, size, 24), (-364, -76));
+        assert_eq!(position(Corner::BottomLeft, bounds, size, 24), (-1896, 886));
+        assert_eq!(position(Corner::BottomRight, bounds, size, 24), (-364, 886));
+    }
+
+    #[test]
+    fn duration_yields_one_hold_deadline_then_fade_frames() {
+        let hold = show_for(3500);
+        assert_eq!(show_for(0), Duration::from_secs(1));
+        assert_eq!(show_for(u32::MAX), Duration::from_secs(10));
+        let one_sec = Duration::from_secs(1);
+        assert_eq!(notice_phase(one_sec, hold), (255, Some(hold - one_sec)));
+        assert_eq!(notice_phase(hold, hold), (255, Some(FADE_FRAME)));
+        assert_eq!(notice_phase(hold + FADE / 2, hold), (127, Some(FADE_FRAME)));
+        assert_eq!(notice_phase(hold + FADE, hold), (0, None));
+    }
+
+    #[test]
+    fn posting_from_another_thread_signals_the_waiter() {
+        let inbox = Mutex::new(Inbox::new());
+        let wake = NoticeWake::bind(&inbox).unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(wake.handle(), 0) },
+            WAIT_TIMEOUT
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                enqueue(
+                    &inbox,
+                    Note {
+                        title: "notice".into(),
+                        detail: String::new(),
+                        ok: true,
+                    },
+                )
+            });
+            assert_eq!(
+                unsafe { WaitForSingleObject(wake.handle(), 1000) },
+                WAIT_OBJECT_0
+            );
+        });
+        assert_eq!(
+            inbox.lock().unwrap().pending.take().unwrap().title,
+            "notice"
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(wake.handle(), 0) },
+            WAIT_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn errors_mode_keeps_the_latest_error_when_success_arrives_before_the_wake() {
+        let inbox = Mutex::new(Inbox::new());
+        let push = |title: &str, ok| {
+            enqueue(
+                &inbox,
+                Note {
+                    title: title.into(),
+                    detail: String::new(),
+                    ok,
+                },
+            )
+        };
+        push("old error", false);
+        push("latest error", false);
+        push("success", true);
+        push("latest success", true);
+        assert_eq!(
+            inbox
+                .lock()
+                .unwrap()
+                .take(NoticeMode::Errors)
+                .unwrap()
+                .title,
+            "latest error"
+        );
+        assert!(inbox.lock().unwrap().take(NoticeMode::All).is_none());
+        push("error", false);
+        push("success", true);
+        assert_eq!(
+            inbox.lock().unwrap().take(NoticeMode::All).unwrap().title,
+            "success"
+        );
+    }
 }

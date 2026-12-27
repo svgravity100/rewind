@@ -171,12 +171,25 @@ pub fn parse(data: Vec<u8>) -> Result<Segment, String> {
         if off + size as usize > data.len() {
             return Err(bad("кадр за концом файла"));
         }
-        let key = keys.as_ref().map_or(true, |k| k.binary_search(&(i as u32 + 1)).is_ok());
-        frames.push(Frame { off, size, time: times[i], key });
+        let key = keys
+            .as_ref()
+            .map_or(true, |k| k.binary_search(&(i as u32 + 1)).is_ok());
+        frames.push(Frame {
+            off,
+            size,
+            time: times[i],
+            key,
+        });
     }
-    Ok(Segment { data, timescale, stsd, frames })
+    Ok(Segment {
+        data,
+        timescale,
+        stsd,
+        frames,
+    })
 }
 
+#[cfg(test)]
 pub fn read(path: &Path) -> Result<Segment, String> {
     parse(std::fs::read(path).map_err(|e| format!("Чтение буфера: {e}"))?)
 }

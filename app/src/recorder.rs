@@ -1,18 +1,17 @@
 //! The always-on pipeline: capture → encoder → rolling buffer of short
-//! segment files on disk. Old segments are deleted as soon as they fall out
-//! of the buffer window (or out of a manual recording).
+//! segments on disk or in memory. Saves pin their own snapshot of history.
 //!
 //! MP4 mode: frames go to the H.264 encoder (one MP4 per segment), sound is
 //! kept as raw PCM next to it. AVI mode: frames become JPEGs in a record file.
 
-use crate::avi;
+mod writer;
+
 use crate::capture::{self, Capturer, MonitorInfo};
+use crate::clip_save::Permit;
 use crate::mf;
-use crate::settings::{Codec, Format};
-use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError};
-use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use crate::saves::SaveQueue;
+use crate::settings::{Codec, Format, StorageMode};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,20 +23,48 @@ const SEGMENT_MS: u64 = 10_000;
 const MAX_RAW_QUEUE: usize = 8;
 
 pub enum AppEvent {
-    Saved { path: PathBuf, secs: f64, bytes: u64, what: String, truncated: bool },
+    Saved {
+        path: PathBuf,
+        secs: f64,
+        bytes: u64,
+        what: String,
+        truncated: bool,
+    },
     Error(String),
 }
 
 pub enum WriterMsg {
     /// JPEG frame (AVI mode).
-    Video { slot: u64, data: Vec<u8> },
+    Video {
+        slot: u64,
+        generation: u64,
+        data: Vec<u8>,
+    },
     /// NV12 frame (MP4 mode).
-    Raw { slot: u64, data: Vec<u8> },
+    Raw {
+        slot: u64,
+        data: Vec<u8>,
+    },
     /// NV12 frame on the video card (MP4, GPU mode).
-    Gpu { slot: u64, sample: mf::Mf<IMFSample> },
+    Gpu {
+        slot: u64,
+        sample: mf::Mf<IMFSample>,
+    },
     /// PCM block for one sound track (index into the clip's track list).
-    Audio { track: u8, pos: u64, data: Vec<u8> },
-    Save { from_ms: u64, out: PathBuf, what: String },
+    Audio {
+        track: u8,
+        pos: u64,
+        data: Vec<u8>,
+    },
+    Save {
+        from_ms: u64,
+        to_ms: u64,
+        out: PathBuf,
+        what: String,
+        permit: Permit,
+    },
+    Device(mf::Mf<IMFDXGIDeviceManager>),
+    Discontinuity,
     Stop,
 }
 
@@ -46,6 +73,13 @@ pub struct Shared {
     pub buffer_secs: AtomicU64,
     pub buffered_ms: AtomicU64,
     pub disk_bytes: AtomicU64,
+    pub ram_bytes: AtomicU64,
+    pub pinned_bytes: Arc<AtomicU64>,
+    pub bytes_written: AtomicU64,
+    pub dropped_queue: AtomicU64,
+    pub dropped_convert: AtomicU64,
+    pub dropped_encode: AtomicU64,
+    pub capture_losses: AtomicU64,
     pub frames_sent: AtomicU64,
     pub frames_dropped: AtomicU64,
     pub fps_x10: AtomicU64,
@@ -59,11 +93,11 @@ pub struct Shared {
     pub error: Mutex<Option<String>>,
     pub audio_note: Mutex<Option<String>>,
     pub format_note: Mutex<Option<String>>,
-    pub saving: AtomicU32,
+    pub saving: Arc<AtomicU32>,
     pub show_cursor: AtomicBool,
     raw_queued: AtomicUsize,
-    /// GPU mode: lets the encoder use the capture device (set before the first frame).
-    gpu_manager: Mutex<Option<mf::Mf<IMFDXGIDeviceManager>>>,
+    jpeg_inflight: Mutex<std::collections::BTreeSet<u64>>,
+    gpu_failed: AtomicBool,
 }
 
 pub struct PipelineConfig {
@@ -82,6 +116,8 @@ pub struct PipelineConfig {
     pub chat_apps: Vec<String>,
     pub mic: bool,
     pub temp_dir: PathBuf,
+    pub storage: StorageMode,
+    pub ram_mib: u32,
     pub key: String,
 }
 
@@ -89,6 +125,7 @@ pub struct Pipeline {
     pub shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     writer_tx: Sender<WriterMsg>,
+    saves: SaveQueue,
     threads: Vec<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
     t0: Instant,
@@ -107,28 +144,78 @@ pub struct Pipeline {
 
 struct Frame {
     slot: u64,
+    generation: u64,
     data: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
 struct Spec {
+    storage: StorageMode,
+    budget: u64,
     fps: u32,
     w: u32,
     h: u32,
     audio_tracks: u8,
-    /// Stored sound tracks when "всё вместе" is made at saving time
-    /// (1 game, 2 chat, 3 mic); n_parts 0: tracks stored as they are.
-    parts: [u8; 3],
+    /// Number of stored sound tracks when the mix is made at save time.
     n_parts: u8,
     format: Format,
     bitrate: u32,
     codec: Codec,
 }
 
+fn probe_gpu(cfg: &PipelineConfig, monitor: &MonitorInfo) -> Result<(), String> {
+    if cfg.storage == StorageMode::Disk {
+        crate::gpu::probe(
+            monitor,
+            &cfg.temp_dir,
+            cfg.out_w,
+            cfg.out_h,
+            cfg.fps,
+            cfg.bitrate,
+            cfg.codec,
+        )
+    } else {
+        crate::gpu::probe_memory(
+            monitor,
+            cfg.out_w,
+            cfg.out_h,
+            cfg.fps,
+            cfg.bitrate,
+            cfg.codec,
+        )
+    }
+}
+
+fn probe_cpu(cfg: &PipelineConfig) -> Result<(), String> {
+    let (w, h) = (cfg.out_w, cfg.out_h);
+    if cfg.storage == StorageMode::Disk {
+        return mf::probe(&cfg.temp_dir, w, h, cfg.fps, cfg.bitrate, cfg.codec);
+    }
+    let (mut encoder, stream) =
+        mf::VideoSegWriter::create_memory(w, h, cfg.fps, cfg.bitrate, cfg.codec, None)?;
+    let blank = vec![128; (w * h * 3 / 2) as usize];
+    for slot in 0..3 {
+        encoder.write(&blank, slot)?;
+    }
+    encoder.finish()?;
+    if stream.bytes()?.is_empty() {
+        return Err("Пустой поток MP4 в памяти".into());
+    }
+    Ok(())
+}
+
 impl Pipeline {
-    pub fn start(mut cfg: PipelineConfig, buffer_secs: u64, events: Sender<AppEvent>) -> Pipeline {
-        let _ = fs::create_dir_all(&cfg.temp_dir);
-        let shared = Arc::new(Shared::default());
+    pub fn start(
+        mut cfg: PipelineConfig,
+        buffer_secs: u64,
+        events: Sender<AppEvent>,
+        saves: SaveQueue,
+    ) -> Result<Pipeline, String> {
+        let session = writer::Session::open(cfg.temp_dir.clone(), cfg.storage)?;
+        let shared = Arc::new(Shared {
+            saving: saves.counter(),
+            ..Shared::default()
+        });
         shared.buffer_secs.store(buffer_secs, Ordering::Relaxed);
         let mut gpu = false;
         if cfg.format == Format::Mp4 {
@@ -139,14 +226,19 @@ impl Pipeline {
             let probe = std::thread::scope(|s| {
                 s.spawn(|| {
                     mf::com_init();
-                    if cfg.codec == Codec::Hevc && mf::probe(&cfg.temp_dir, cfg.out_w, cfg.out_h, cfg.fps, cfg.bitrate, Codec::Hevc).is_err() {
+                    let mut cpu = probe_cpu(&cfg);
+                    if cfg.codec == Codec::Hevc && cpu.is_err() {
                         cfg.codec = Codec::H264;
                         cfg.bitrate = (cfg.bitrate as f64 / 0.6) as u32;
-                        *shared.format_note.lock().unwrap() = Some("HEVC этой видеокартой не поддерживается — пишу в H.264".into());
+                        cpu = probe_cpu(&cfg);
+                        *shared.format_note.lock().unwrap() =
+                            Some("HEVC этой видеокартой не поддерживается — пишу в H.264".into());
                     }
-                    mf::probe(&cfg.temp_dir, cfg.out_w, cfg.out_h, cfg.fps, cfg.bitrate, cfg.codec)?;
-                    Ok::<bool, String>(std::env::var_os("RB_NOGPU").is_none()
-                        && crate::gpu::probe(&cfg.monitor, &cfg.temp_dir, cfg.out_w, cfg.out_h, cfg.fps, cfg.bitrate, cfg.codec).is_ok())
+                    cpu?;
+                    if std::env::var_os("RB_NOGPU").is_some() {
+                        return Ok::<bool, String>(false);
+                    }
+                    Ok(probe_gpu(&cfg, &cfg.monitor).is_ok())
                 })
                 .join()
                 .unwrap_or_else(|_| Err("сбой проверки".into()))
@@ -161,7 +253,7 @@ impl Pipeline {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let t0 = Instant::now();
-        let (writer_tx, writer_rx) = unbounded::<WriterMsg>();
+        let (writer_tx, writer_rx) = bounded::<WriterMsg>(128);
         let any_audio = cfg.game_audio || cfg.chat_track || cfg.mic;
         let mix_only = cfg.format == Format::Avi;
         let tracks = if !any_audio {
@@ -180,7 +272,10 @@ impl Pipeline {
                 let rx = frame_rx.clone();
                 let tx = writer_tx.clone();
                 let (w, h, q) = (cfg.out_w, cfg.out_h, cfg.quality);
-                threads.push(std::thread::spawn(move || encoder_thread(rx, tx, w, h, q)));
+                let sh = shared.clone();
+                threads.push(std::thread::spawn(move || {
+                    encoder_thread(rx, tx, w, h, q, sh)
+                }));
             }
             Some(frame_tx)
         } else {
@@ -201,20 +296,13 @@ impl Pipeline {
 
         let stored = crate::audio::stored(&tracks);
         let derived_mix = stored.len() < tracks.len();
-        let mut parts = [0u8; 3];
-        for (i, t) in stored.iter().take(3).enumerate() {
-            parts[i] = match t {
-                crate::audio::Track::Game => 1,
-                crate::audio::Track::Chat => 2,
-                _ => 3,
-            };
-        }
         let spec = Spec {
+            storage: cfg.storage,
+            budget: u64::from(cfg.ram_mib) << 20,
             fps: cfg.fps,
             w: cfg.out_w,
             h: cfg.out_h,
             audio_tracks: tracks.len() as u8,
-            parts,
             n_parts: if derived_mix { stored.len() as u8 } else { 0 },
             format: cfg.format,
             bitrate: cfg.bitrate,
@@ -222,9 +310,9 @@ impl Pipeline {
         };
         let writer = {
             let sh = shared.clone();
-            let dir = cfg.temp_dir.clone();
             let ev = events.clone();
-            std::thread::spawn(move || writer_thread(writer_rx, sh, t0, spec, dir, ev))
+            let queue = saves.clone();
+            std::thread::spawn(move || writer::run(writer_rx, sh, t0, spec, session, ev, queue))
         };
 
         let key = cfg.key.clone();
@@ -232,10 +320,14 @@ impl Pipeline {
             let sh = shared.clone();
             let st = stop.clone();
             let wtx = writer_tx.clone();
-            threads.insert(0, std::thread::spawn(move || capture_thread(cfg, gpu, sh, st, frame_tx, wtx, t0)));
+            threads.insert(
+                0,
+                std::thread::spawn(move || capture_thread(cfg, gpu, sh, st, frame_tx, wtx, t0)),
+            );
         }
 
-        Pipeline {
+        Ok(Pipeline {
+            saves,
             shared,
             stop,
             writer_tx,
@@ -250,19 +342,34 @@ impl Pipeline {
             format: spec.format,
             gpu,
             tracks,
-        }
+        })
     }
 
     pub fn now_ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
     }
 
-    pub fn save_last(&self, secs: u64, out: PathBuf, what: String) {
-        let from_ms = self.now_ms().saturating_sub(secs * 1000);
-        let _ = self.writer_tx.send(WriterMsg::Save { from_ms, out, what });
+    pub fn save_last(&self, secs: u64, out: PathBuf, what: String) -> Result<(), String> {
+        let to_ms = self.now_ms();
+        let from_ms = to_ms.saturating_sub(secs.saturating_mul(1000));
+        let permit = self.saves.reserve()?;
+        self.writer_tx
+            .try_send(WriterMsg::Save {
+                from_ms,
+                to_ms,
+                out,
+                what,
+                permit,
+            })
+            .map_err(|_| "Поток записи занят или остановлен".into())
     }
 
     pub fn stop(mut self) {
+        // The mixer deliberately runs 100 ms behind video. Let the last accepted
+        // hotkey reach its audio watermark even on an immediate exit.
+        if self.shared.saving.load(Ordering::Acquire) > 0 && !self.tracks.is_empty() {
+            std::thread::sleep(Duration::from_millis(150));
+        }
         self.stop.store(true, Ordering::Relaxed);
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -272,6 +379,18 @@ impl Pipeline {
             let _ = w.join();
         }
     }
+}
+
+#[test]
+fn retry_delay_caps_and_does_not_spin() {
+    assert_eq!(
+        [0, 1, 2, 3, 500].map(retry_delay_ms),
+        [500, 1000, 2000, 4000, 4000]
+    );
+}
+
+fn retry_delay_ms(attempt: u32) -> u64 {
+    500 << attempt.min(3)
 }
 
 fn capture_thread(
@@ -284,43 +403,115 @@ fn capture_thread(
     t0: Instant,
 ) {
     crate::util::time_critical();
-    let mut cap = match Capturer::new(&cfg.monitor) {
-        Ok(c) => c,
-        Err(e) => {
-            *shared.error.lock().unwrap() = Some(e);
-            return;
+    mf::com_init();
+    let mut attempt = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        let before = shared.frames_sent.load(Ordering::Relaxed);
+        let monitor = if attempt == 0 {
+            Some(cfg.monitor.clone())
+        } else {
+            capture::same_monitor(&cfg.monitor)
+        };
+        let result = monitor
+            .ok_or_else(|| "Ожидаю исходный монитор".to_owned())
+            .and_then(|monitor| {
+                let use_gpu = gpu
+                    && !shared.gpu_failed.load(Ordering::Acquire)
+                    && (attempt == 0 || probe_gpu(&cfg, &monitor).is_ok());
+                if gpu && !use_gpu {
+                    *shared.format_note.lock().unwrap() =
+                        Some("После восстановления конвертация выполняется на CPU".into());
+                }
+                let cap = Capturer::new(&monitor)?;
+                capture_epoch(
+                    &cfg,
+                    cap,
+                    &monitor,
+                    use_gpu,
+                    &shared,
+                    &stop,
+                    jpeg_tx.as_ref(),
+                    &writer_tx,
+                    t0,
+                )
+            });
+        let Err(msg) = result else { break };
+        if shared.frames_sent.load(Ordering::Relaxed) != before {
+            attempt = 0;
         }
-    };
+        if attempt == 0 {
+            shared.capture_losses.fetch_add(1, Ordering::Relaxed);
+            if writer_tx.send(WriterMsg::Discontinuity).is_err() {
+                break;
+            }
+        }
+        shared.fps_x10.store(0, Ordering::Relaxed);
+        crate::error_log::record("capture", &msg);
+        *shared.error.lock().unwrap() = Some(format!("Восстанавливаю захват: {msg}"));
+        for _ in 0..retry_delay_ms(attempt) / 100 {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_epoch(
+    cfg: &PipelineConfig,
+    mut cap: Capturer,
+    monitor: &MonitorInfo,
+    gpu: bool,
+    shared: &Shared,
+    stop: &AtomicBool,
+    jpeg_tx: Option<&Sender<Frame>>,
+    writer_tx: &Sender<WriterMsg>,
+    t0: Instant,
+) -> Result<(), String> {
     // GPU mode: pictures stay on the video card and are converted there.
     let mut conv: Option<crate::gpu::Converter> = None;
     let mut white = 1.0f32;
-    if gpu {
+    let manager = if gpu {
         cap.gpu = true;
         // HDR screen (or RB_FORCE_HDR for testing on a normal one): 16-bit capture,
         // tone-mapped to normal colours on the video card.
-        let hdr_on = capture::is_hdr(&cfg.monitor);
-        if hdr_on || std::env::var_os("RB_FORCE_HDR").is_some() {
-            if cap.set_hdr(true).is_ok() {
-                white = if hdr_on { capture::sdr_white(&cfg.monitor) } else { 1.0 };
-            }
+        let hdr_on = capture::is_hdr(monitor);
+        if (hdr_on || std::env::var_os("RB_FORCE_HDR").is_some()) && cap.set_hdr(true).is_ok() {
+            white = if hdr_on {
+                capture::sdr_white(monitor)
+            } else {
+                1.0
+            };
         }
-        match unsafe { crate::gpu::device_manager(cap.device()) } {
-            Ok(m) => *shared.gpu_manager.lock().unwrap() = Some(mf::Mf(m)),
-            Err(e) => {
-                *shared.error.lock().unwrap() = Some(e);
-                return;
-            }
-        }
-    }
+        // SAFETY: this thread owns the live capturer/device and has initialized COM.
+        let m = unsafe { crate::gpu::device_manager(cap.device()) }?;
+        writer_tx
+            .send(WriterMsg::Device(mf::Mf(m.clone())))
+            .map_err(|_| "Писатель остановлен")?;
+        Some(m)
+    } else {
+        None
+    };
     let fps = cfg.fps as f64;
     let (w, h) = (cfg.out_w, cfg.out_h);
-    let mut scaled = if gpu { Vec::new() } else { vec![0u8; (w * h * 4) as usize] };
+    let mut scaled = if gpu {
+        Vec::new()
+    } else {
+        vec![0u8; (w * h * 4) as usize]
+    };
     let mut have = false;
     let mut dirty = false;
     let mut last_sent = Instant::now() - Duration::from_secs(10);
     let mut fps_window = (Instant::now(), 0u64);
     let mut last_change = Instant::now();
+    let mut failures = 0;
+    let mut conversion_errors = 0;
     while !stop.load(Ordering::Relaxed) {
+        if gpu && shared.gpu_failed.load(Ordering::Acquire) {
+            return Err("Не удалось продолжить кодирование на GPU".into());
+        }
         // Still screen: instead of asking 60 times a second, wait (up to 100 ms,
         // and not past the once-a-second refresh) for Windows to hand over a
         // new picture. While things move, take the latest one once per frame.
@@ -335,6 +526,7 @@ fn capture_thread(
         let slot = (t0.elapsed().as_secs_f64() * fps) as u64;
         if matches!(got, Ok(true)) {
             last_change = Instant::now();
+            failures = 0;
         }
         match got {
             Ok(true) if gpu => {
@@ -353,6 +545,10 @@ fn capture_thread(
             }
             Ok(false) => {}
             Err(e) => {
+                failures += 1;
+                if cap.device_lost() || failures >= 3 {
+                    return Err(e);
+                }
                 *shared.error.lock().unwrap() = Some(e);
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
@@ -361,26 +557,50 @@ fn capture_thread(
         // Send changed pictures, plus a refresh at least once a second so
         // every part of the buffer has a picture to start from.
         if have && (dirty || last_sent.elapsed() >= Duration::from_secs(1)) {
-            let sent = match &jpeg_tx {
-                Some(tx) => match tx.try_send(Frame { slot, data: scaled.clone() }) {
-                    Ok(()) => true,
-                    Err(TrySendError::Full(_)) => false,
-                    Err(TrySendError::Disconnected(_)) => break,
-                },
+            let mut queue_full = true;
+            let sent = match jpeg_tx {
+                Some(tx) => {
+                    let frame = Frame {
+                        slot,
+                        generation: shared.capture_losses.load(Ordering::Relaxed),
+                        data: scaled.clone(),
+                    };
+                    let mut inflight = shared.jpeg_inflight.lock().unwrap();
+                    match tx.try_send(frame) {
+                        Ok(()) => {
+                            inflight.insert(slot);
+                            true
+                        }
+                        Err(TrySendError::Full(_)) => false,
+                        Err(TrySendError::Disconnected(_)) => break,
+                    }
+                }
                 None if gpu => {
                     if shared.raw_queued.load(Ordering::Relaxed) >= MAX_RAW_QUEUE {
                         false
                     } else if let Some(latest) = cap.latest().cloned() {
-                        if conv.as_ref().is_none_or(|c| c.in_w != cap.width || c.in_h != cap.height) {
-                            match crate::gpu::Converter::new(cap.device(), cap.width, cap.height, w, h, cfg.fps) {
+                        if conv
+                            .as_ref()
+                            .is_none_or(|c| c.in_w != cap.width || c.in_h != cap.height)
+                        {
+                            let manager = manager.as_ref().ok_or("Нет менеджера видеокарты")?;
+                            match crate::gpu::Converter::new_with_manager(
+                                cap.device(),
+                                cap.width,
+                                cap.height,
+                                w,
+                                h,
+                                cfg.fps,
+                                manager,
+                            ) {
                                 Ok(mut c) => {
                                     c.white = white;
                                     conv = Some(c)
                                 }
                                 Err(e) => {
-                                    *shared.error.lock().unwrap() = Some(e);
-                                    std::thread::sleep(Duration::from_millis(500));
-                                    continue;
+                                    shared.dropped_convert.fetch_add(1, Ordering::Relaxed);
+                                    shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                                    return Err(e);
                                 }
                             }
                         }
@@ -389,13 +609,21 @@ fn capture_thread(
                         let src = c.compose(&latest, pointer);
                         match c.convert(&src) {
                             Ok(sample) => {
+                                conversion_errors = 0;
                                 shared.raw_queued.fetch_add(1, Ordering::Relaxed);
-                                if writer_tx.send(WriterMsg::Gpu { slot, sample }).is_err() {
-                                    break;
-                                }
-                                true
+                                send_frame(writer_tx, shared, WriterMsg::Gpu { slot, sample })?
                             }
                             Err(e) => {
+                                shared.dropped_convert.fetch_add(1, Ordering::Relaxed);
+                                conversion_errors += 1;
+                                if cap.device_lost() || conversion_errors >= 3 {
+                                    if conversion_errors >= 3 {
+                                        shared.gpu_failed.store(true, Ordering::Release);
+                                    }
+                                    shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                                    return Err(e);
+                                }
+                                queue_full = false;
                                 *shared.error.lock().unwrap() = Some(e);
                                 false
                             }
@@ -411,10 +639,7 @@ fn capture_thread(
                         let mut nv12 = Vec::new();
                         mf::bgra_to_nv12_par(&scaled, w as usize, h as usize, &mut nv12);
                         shared.raw_queued.fetch_add(1, Ordering::Relaxed);
-                        if writer_tx.send(WriterMsg::Raw { slot, data: nv12 }).is_err() {
-                            break;
-                        }
-                        true
+                        send_frame(writer_tx, shared, WriterMsg::Raw { slot, data: nv12 })?
                     }
                 }
             };
@@ -425,6 +650,9 @@ fn capture_thread(
                 fps_window.1 += 1;
             } else {
                 shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                if queue_full {
+                    shared.dropped_queue.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         if fps_window.0.elapsed() >= Duration::from_secs(1) {
@@ -440,292 +668,45 @@ fn capture_thread(
             }
         }
     }
+    Ok(())
 }
 
-fn encoder_thread(rx: Receiver<Frame>, tx: Sender<WriterMsg>, w: u32, h: u32, q: u8) {
+fn send_frame(tx: &Sender<WriterMsg>, shared: &Shared, msg: WriterMsg) -> Result<bool, String> {
+    if let Err(e) = tx.try_send(msg) {
+        shared.raw_queued.fetch_sub(1, Ordering::Relaxed);
+        if e.is_disconnected() {
+            return Err("Писатель остановлен".into());
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn encoder_thread(
+    rx: Receiver<Frame>,
+    tx: Sender<WriterMsg>,
+    w: u32,
+    h: u32,
+    q: u8,
+    shared: Arc<Shared>,
+) {
     while let Ok(f) = rx.recv() {
         let mut out = Vec::with_capacity((w * h / 4) as usize);
         let enc = jpeg_encoder::Encoder::new(&mut out, q);
-        if enc.encode(&f.data, w as u16, h as u16, jpeg_encoder::ColorType::Bgra).is_ok()
-            && tx.send(WriterMsg::Video { slot: f.slot, data: out }).is_err()
+        if let Err(e) = enc.encode(&f.data, w as u16, h as u16, jpeg_encoder::ColorType::Bgra) {
+            shared.jpeg_inflight.lock().unwrap().remove(&f.slot);
+            shared.dropped_encode.fetch_add(1, Ordering::Relaxed);
+            shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
+            crate::error_log::record("jpeg", &e.to_string());
+        } else if tx
+            .send(WriterMsg::Video {
+                slot: f.slot,
+                generation: f.generation,
+                data: out,
+            })
+            .is_err()
         {
             break;
-        }
-    }
-}
-
-pub struct Segment {
-    /// Record file: JPEG frames + PCM (AVI mode) or only PCM (MP4 mode).
-    pub path: PathBuf,
-    pub mp4: Option<PathBuf>,
-    pub base_slot: AtomicU64,
-    pub has_video: AtomicBool,
-    pub ready: AtomicBool,
-    pub start_ms: u64,
-    pub end_ms: AtomicU64,
-    pub bytes: AtomicU64,
-}
-
-impl Drop for Segment {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        if let Some(m) = &self.mp4 {
-            let _ = fs::remove_file(m);
-        }
-    }
-}
-
-struct Cur {
-    rec: BufWriter<File>,
-    seg: Arc<Segment>,
-    vw: Option<mf::VideoSegWriter>,
-}
-
-fn close(cur: &mut Option<Cur>, segs: &mut VecDeque<Arc<Segment>>) {
-    if let Some(mut c) = cur.take() {
-        let _ = c.rec.flush();
-        let seg = c.seg.clone();
-        match c.vw.take() {
-            Some(vw) => {
-                std::thread::spawn(move || {
-                    mf::com_init();
-                    let _ = vw.finish();
-                    if let Some(m) = &seg.mp4 {
-                        let n = fs::metadata(m).map(|m| m.len()).unwrap_or(0);
-                        seg.bytes.fetch_add(n, Ordering::Relaxed);
-                    }
-                    seg.ready.store(true, Ordering::Release);
-                });
-            }
-            None => seg.ready.store(true, Ordering::Release),
-        }
-        segs.push_back(c.seg);
-    }
-}
-
-fn writer_thread(
-    rx: Receiver<WriterMsg>,
-    shared: Arc<Shared>,
-    t0: Instant,
-    spec: Spec,
-    dir: PathBuf,
-    events: Sender<AppEvent>,
-) {
-    if spec.format == Format::Mp4 {
-        mf::com_init();
-    }
-    let mut segs: VecDeque<Arc<Segment>> = VecDeque::new();
-    let mut cur: Option<Cur> = None;
-    let mut n = 0u64;
-    let mut reported = false;
-    let mut report = |msg: String| {
-        if !reported {
-            reported = true;
-            let _ = events.send(AppEvent::Error(msg));
-        }
-    };
-
-    loop {
-        let msg = match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(m) => Some(m),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        let now = t0.elapsed().as_millis() as u64;
-
-        // Open a segment when needed.
-        let mut ensure = |cur: &mut Option<Cur>, report: &mut dyn FnMut(String)| -> bool {
-            if cur.is_some() {
-                return true;
-            }
-            let path = dir.join(format!("seg{n:06}.buf"));
-            let mp4 = (spec.format == Format::Mp4).then(|| dir.join(format!("seg{n:06}.mp4")));
-            n += 1;
-            match File::create(&path) {
-                Ok(f) => {
-                    let seg = Arc::new(Segment {
-                        path,
-                        mp4,
-                        base_slot: AtomicU64::new(0),
-                        has_video: AtomicBool::new(false),
-                        ready: AtomicBool::new(false),
-                        start_ms: now,
-                        end_ms: AtomicU64::new(now),
-                        bytes: AtomicU64::new(0),
-                    });
-                    *cur = Some(Cur { rec: BufWriter::with_capacity(1 << 20, f), seg, vw: None });
-                    true
-                }
-                Err(e) => {
-                    report(format!("Нет записи на диск: {e}"));
-                    false
-                }
-            }
-        };
-
-        match msg {
-            Some(WriterMsg::Video { slot, data }) => {
-                if ensure(&mut cur, &mut report) {
-                    let c = cur.as_mut().unwrap();
-                    if avi::write_record(&mut c.rec, avi::KIND_VIDEO, slot, &data).is_ok() {
-                        c.seg.end_ms.store(now, Ordering::Relaxed);
-                        c.seg.bytes.fetch_add((data.len() + avi::REC_HEADER) as u64, Ordering::Relaxed);
-                        c.seg.has_video.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-            Some(m @ (WriterMsg::Raw { .. } | WriterMsg::Gpu { .. })) => {
-                // A picture in memory (NV12 bytes) or on the video card (GPU mode).
-                let (slot, frame) = match m {
-                    WriterMsg::Raw { slot, data } => (slot, Ok(data)),
-                    WriterMsg::Gpu { slot, sample } => (slot, Err(sample)),
-                    _ => unreachable!(),
-                };
-                shared.raw_queued.fetch_sub(1, Ordering::Relaxed);
-                // MP4 segments always start on a fresh frame (= key frame).
-                if cur.as_ref().is_some_and(|c| now.saturating_sub(c.seg.start_ms) >= SEGMENT_MS) {
-                    close(&mut cur, &mut segs);
-                }
-                if ensure(&mut cur, &mut report) {
-                    let c = cur.as_mut().unwrap();
-                    if c.vw.is_none() {
-                        let path = c.seg.mp4.as_ref().unwrap();
-                        let made = match (&frame, shared.gpu_manager.lock().unwrap().as_ref()) {
-                            (Err(_), Some(m)) => mf::VideoSegWriter::create_gpu(path, spec.w, spec.h, spec.fps, spec.bitrate, spec.codec, &m.0),
-                            (Err(_), None) => Err("нет видеокарты для кодировщика".into()),
-                            (Ok(_), _) => mf::VideoSegWriter::create(path, spec.w, spec.h, spec.fps, spec.bitrate, spec.codec),
-                        };
-                        match made {
-                            Ok(v) => {
-                                c.vw = Some(v);
-                                c.seg.base_slot.store(slot, Ordering::Relaxed);
-                                c.seg.has_video.store(true, Ordering::Relaxed);
-                            }
-                            Err(e) => report(format!("Кодировщик видео: {e}")),
-                        }
-                    }
-                    if let Some(vw) = c.vw.as_mut() {
-                        let base = c.seg.base_slot.load(Ordering::Relaxed);
-                        if slot >= base {
-                            let r = match &frame {
-                                Ok(data) => vw.write(data, slot - base),
-                                Err(sample) => vw.write_sample(&sample.0, slot - base),
-                            };
-                            if let Err(e) = r {
-                                report(format!("Кодировщик видео: {e}"));
-                            }
-                            c.seg.end_ms.store(now, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-            Some(WriterMsg::Audio { track, pos, data }) => {
-                if ensure(&mut cur, &mut report) {
-                    let c = cur.as_mut().unwrap();
-                    if avi::write_record(&mut c.rec, avi::KIND_AUDIO + track, pos, &data).is_ok() {
-                        c.seg.end_ms.store(now, Ordering::Relaxed);
-                        c.seg.bytes.fetch_add((data.len() + avi::REC_HEADER) as u64, Ordering::Relaxed);
-                    }
-                }
-            }
-            Some(WriterMsg::Stop) => break,
-            Some(WriterMsg::Save { from_ms, out, what }) => {
-                close(&mut cur, &mut segs);
-                let list: Vec<Arc<Segment>> =
-                    segs.iter().filter(|s| s.end_ms.load(Ordering::Relaxed) >= from_ms).cloned().collect();
-                // "Всё вместе" = game + chat + mic (no chat when it is already in the game sound).
-                let mix_weights = (spec.n_parts > 0).then(|| {
-                    let chat_in_game = shared.chat_in_game.load(Ordering::Relaxed);
-                    spec.parts[..spec.n_parts as usize].iter().map(|&p| if p == 2 && chat_in_game { 0.0 } else { 1.0 }).collect()
-                });
-                let clip = avi::ClipSpec { from_ms, to_ms: now, fps: spec.fps, width: spec.w, height: spec.h, audio_tracks: spec.audio_tracks, mix_weights };
-                let ev = events.clone();
-                let sh = shared.clone();
-                sh.saving.fetch_add(1, Ordering::Relaxed);
-                std::thread::spawn(move || {
-                    save_clip(&list, &clip, spec.format, &out, what, &ev);
-                    drop(list);
-                    sh.saving.fetch_sub(1, Ordering::Relaxed);
-                });
-            }
-            None => {}
-        }
-        if spec.format == Format::Avi && cur.as_ref().is_some_and(|c| now.saturating_sub(c.seg.start_ms) >= SEGMENT_MS) {
-            close(&mut cur, &mut segs);
-        }
-        let window = shared.buffer_secs.load(Ordering::Relaxed) * 1000;
-        let keep_from = now.saturating_sub(window);
-        while segs.front().is_some_and(|s| s.end_ms.load(Ordering::Relaxed) < keep_from) {
-            segs.pop_front();
-        }
-        let oldest = segs.front().map(|s| s.start_ms).or(cur.as_ref().map(|c| c.seg.start_ms));
-        let buffered = oldest.map_or(0, |o| now.saturating_sub(o)).min(window);
-        shared.buffered_ms.store(buffered, Ordering::Relaxed);
-        let mut bytes: u64 = segs.iter().map(|s| s.bytes.load(Ordering::Relaxed)).sum();
-        if let Some(c) = &cur {
-            bytes += c.seg.bytes.load(Ordering::Relaxed);
-            if c.vw.is_some() {
-                bytes += spec.bitrate as u64 / 8 * now.saturating_sub(c.seg.start_ms) / 1000;
-            }
-        }
-        shared.disk_bytes.store(bytes, Ordering::Relaxed);
-    }
-    close(&mut cur, &mut segs);
-    // Let finalisers finish before the files are removed.
-    let t = Instant::now();
-    while segs.iter().any(|s| !s.ready.load(Ordering::Acquire)) && t.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    drop(segs);
-    let _ = fs::remove_dir(&dir);
-    // And the "RewindBuffer" folder itself once no buffer uses it (only if empty).
-    if let Some(parent) = dir.parent() {
-        let _ = fs::remove_dir(parent);
-    }
-}
-
-fn save_clip(list: &[Arc<Segment>], clip: &avi::ClipSpec, format: Format, out: &PathBuf, what: String, ev: &Sender<AppEvent>) {
-    if let Some(d) = out.parent() {
-        let _ = fs::create_dir_all(d);
-    }
-    let t = Instant::now();
-    while list.iter().any(|s| !s.ready.load(Ordering::Acquire)) && t.elapsed() < Duration::from_secs(15) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if std::env::var_os("RB_PROF").is_some() {
-        println!("prof: waited for segments {:?}", t.elapsed());
-    }
-    let r = match format {
-        Format::Avi => {
-            let paths: Vec<PathBuf> = list.iter().map(|s| s.path.clone()).collect();
-            avi::assemble(&paths, clip, out).map_err(|e| e.to_string())
-        }
-        Format::Mp4 => {
-            let refs: Vec<mf::SegRef> = list
-                .iter()
-                .filter(|s| s.has_video.load(Ordering::Relaxed))
-                .map(|s| mf::SegRef {
-                    mp4: s.mp4.clone().unwrap(),
-                    audio: s.path.clone(),
-                    base_slot: s.base_slot.load(Ordering::Relaxed),
-                })
-                .collect();
-            mf::save_mp4(&refs, clip, out)
-        }
-    };
-    match r {
-        Ok(r) => {
-            let _ = ev.send(AppEvent::Saved {
-                path: out.clone(),
-                secs: r.frames as f64 / clip.fps as f64,
-                bytes: r.bytes,
-                what,
-                truncated: r.truncated,
-            });
-        }
-        Err(e) => {
-            let _ = fs::remove_file(out);
-            let _ = ev.send(AppEvent::Error(format!("Не удалось сохранить: {e}")));
         }
     }
 }

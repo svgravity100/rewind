@@ -154,9 +154,45 @@ impl CrosshairKind {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StorageMode {
+    Disk,
+    Ram,
+    Hybrid,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Theme {
+    Green,
+    Blue,
+    Amber,
+    Mono,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoticeMode {
+    All,
+    Errors,
+    Off,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Corner {
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
+    pub storage: StorageMode,
+    pub ram_mib: u32,
+    pub theme: Theme,
+    pub notices: NoticeMode,
+    pub notice_corner: Corner,
+    pub notice_ms: u32,
     pub replay_enabled: bool,
     pub buffer_minutes: u32,
     pub fps: u32,
@@ -205,6 +241,12 @@ pub const MINUTES_MAX: u32 = 60;
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            storage: StorageMode::Disk,
+            ram_mib: 2048,
+            theme: Theme::Green,
+            notices: NoticeMode::All,
+            notice_corner: Corner::TopRight,
+            notice_ms: 3500,
             replay_enabled: true,
             buffer_minutes: 20,
             fps: 60,
@@ -241,6 +283,10 @@ impl Settings {
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
             .map(|mut s| {
                 s.buffer_minutes = s.buffer_minutes.clamp(MINUTES_MIN, MINUTES_MAX);
+                s.notice_ms = s.notice_ms.clamp(1000, 10000);
+                if !matches!(s.ram_mib, 512 | 1024 | 2048 | 4096 | 8192) {
+                    s.ram_mib = 2048;
+                }
                 if s.version < 2 {
                     // Old defaults (Alt+F-keys) clash with the NVIDIA overlay.
                     let d = Settings::default();
@@ -294,7 +340,7 @@ impl Settings {
     /// Everything that requires restarting the capture when changed.
     pub fn capture_key(&self) -> String {
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{:?}|{:?}",
+            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}",
             self.fps,
             self.resolution,
             self.quality,
@@ -305,7 +351,30 @@ impl Settings {
             self.chat_apps,
             self.microphone,
             self.codec,
-            self.buffer_dir
+            self.buffer_dir,
+            self.storage,
+            if self.storage == StorageMode::Disk {
+                0
+            } else {
+                self.ram_mib
+            }
         )
     }
+}
+
+#[test]
+fn legacy_settings_keep_disk_and_green_without_resetting_hotkeys() {
+    let mut s: Settings = serde_json::from_str(r#"{"fps":120,"buffer_minutes":3}"#).unwrap();
+    assert_eq!(s.storage, StorageMode::Disk);
+    assert_eq!(s.theme, Theme::Green);
+    assert_eq!(s.ram_mib, 2048);
+    assert_eq!(s.fps, 120);
+    let key = s.capture_key();
+    s.theme = Theme::Blue;
+    s.notices = NoticeMode::Off;
+    assert_eq!(key, s.capture_key());
+    s.storage = StorageMode::Ram;
+    assert_ne!(key, s.capture_key());
+    let json = serde_json::to_string(&s).unwrap();
+    assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
 }
