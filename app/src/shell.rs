@@ -11,10 +11,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, IsIconic, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    TranslateMessage, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
+    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
 };
 
 /// Hotkeys that could not be registered, with the reason (shown in the UI).
@@ -49,7 +49,12 @@ fn pump_messages() {
     }
 }
 
-pub fn start(ctrl: Arc<Controller>, console: isize, failed: Failed) -> JoinHandle<()> {
+pub fn start(
+    ctrl: Arc<Controller>,
+    console: isize,
+    to_tray: bool,
+    failed: Failed,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut wake = NoticeWake::new()
             .map_err(|error| {
@@ -60,10 +65,10 @@ pub fn start(ctrl: Arc<Controller>, console: isize, failed: Failed) -> JoinHandl
             })
             .ok();
         let mut hotkeys = Hotkeys::new(ctrl.clone());
-        tray::install(ctrl.clone(), console);
+        let installed = tray::install(ctrl.clone(), console);
+        tray::startup(console, to_tray, installed);
         let mut overlay = Overlay::new();
         let mut toast = Toast::new();
-        let console = HWND(console as *mut _);
         let mut maintenance = Instant::now();
         let mut next_top = maintenance + Duration::from_secs(1);
         let mut toast_at = None;
@@ -141,13 +146,7 @@ pub fn start(ctrl: Arc<Controller>, console: isize, failed: Failed) -> JoinHandl
                         tray::refresh(active);
                     }
                 }
-                // IsIconic may remain true after SW_HIDE; don't hide it a second time.
-                let mut visible =
-                    !console.0.is_null() && unsafe { IsWindowVisible(console).as_bool() };
-                if visible && unsafe { IsIconic(console).as_bool() } {
-                    tray::hide(console.0 as isize);
-                    visible = false;
-                }
+                let visible = tray::maintain_window(console);
                 maintenance = Instant::now() + maintenance_interval(visible);
             }
             if QUIT.load(Ordering::Relaxed) {

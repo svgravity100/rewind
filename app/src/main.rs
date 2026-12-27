@@ -9,6 +9,7 @@ mod autostart;
 mod avi;
 mod capture;
 mod clip_save;
+mod console;
 mod controller;
 mod error_log;
 mod gpu;
@@ -38,7 +39,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND};
 use windows::Win32::System::Console::{
-    GetConsoleMode, GetConsoleProcessList, GetConsoleScreenBufferInfoEx, SetConsoleScreenBufferInfoEx, CONSOLE_CHARACTER_ATTRIBUTES, CONSOLE_SCREEN_BUFFER_INFOEX, GetConsoleWindow, GetStdHandle, SetConsoleCP, SetConsoleCtrlHandler, SetConsoleMode,
+    GetConsoleMode, GetConsoleScreenBufferInfoEx, SetConsoleScreenBufferInfoEx, CONSOLE_CHARACTER_ATTRIBUTES, CONSOLE_SCREEN_BUFFER_INFOEX, GetStdHandle, SetConsoleCP, SetConsoleCtrlHandler, SetConsoleMode,
     SetConsoleOutputCP, CONSOLE_MODE, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, ENABLE_EXTENDED_FLAGS,
     ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -46,8 +47,7 @@ use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CON
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL, DeleteMenu, FindWindowW, GetClassNameW, GetSystemMenu, MF_BYCOMMAND, SC_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, FindWindowW, GetSystemMenu, MF_BYCOMMAND, SC_CLOSE};
 
 /// For the console close handler, which runs on its own thread.
 static CTRL: OnceLock<Arc<Controller>> = OnceLock::new();
@@ -149,29 +149,18 @@ fn main() {
 
     // Started with Windows (autostart): straight into the tray, no window.
     let to_tray = args.iter().any(|a| a == "--tray");
-    let (console, owned, pseudo) = console_info();
-    // Not in a console window of our own (Windows Terminal, or a cmd/PowerShell
-    // window shared with a shell): reopen in our own classic console window —
-    // only that one can be hidden to the tray and taken off the taskbar.
-    if !(owned && !pseudo) && std::env::var_os("RB_CONHOST").is_none() {
-        if let Ok(exe) = std::env::current_exe() {
-            // Started the way Explorer starts programs (ShellExecute): conhost
-            // then opens its own window. CreateProcess with inherited or empty
-            // std handles made conhost run windowless or not start the app.
-            let mut params = format!("\"{}\"", exe.display());
-            for a in &args[1..] {
-                params.push_str(&format!(" \"{a}\""));
-            }
-            std::env::set_var("RB_CONHOST", "1");
-            let params = windows::core::HSTRING::from(params);
-            let r = unsafe { ShellExecuteW(None, w!("open"), w!("conhost.exe"), &params, None, if to_tray { SW_HIDE } else { SW_SHOWNORMAL }) };
-            let ok = r.0 as isize > 32;
-            if ok {
-                return;
-            }
-            std::env::remove_var("RB_CONHOST");
+    let window = console::owned_window();
+    let child = args.iter().any(|a| a == console::CHILD);
+    if console::relaunch(window.is_some(), child) {
+        match console::spawn_owned(to_tray) {
+            Ok(()) => return,
+            Err(e) => error_log::record(
+                "console",
+                &format!("Не удалось открыть отдельное окно: {e}"),
+            ),
         }
     }
+    let console = window.unwrap_or(0);
 
     unsafe {
         // One copy only: a second one would wipe the first one's buffer files.
@@ -204,14 +193,20 @@ fn main() {
         let _ = SetConsoleCP(65001);
     }
     // Only a console we own may be hidden, resized and lose its close button.
-    let hide_hwnd = if owned && !pseudo { console } else { 0 };
     // The classic console garbles 24-bit colour codes (text ends up white), so
     // there the UI uses the 16 standard colours. In our own console window
     // those 16 are repainted to the green theme; Windows Terminal gets RGB.
     // Our own classic console never gets RGB, whatever COLORTERM says.
-    let truecolor = hide_hwnd == 0 && (pseudo || std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit"));
+    let truecolor = console == 0
+        && (std::env::var_os("WT_SESSION").is_some()
+            || std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit"));
     tui::TRUECOLOR.store(truecolor, Ordering::Relaxed);
-    if hide_hwnd != 0 {
+    if console != 0 {
+        if to_tray {
+            // A classic host started directly may already be visible. Hide it
+            // before initializing capture; startup restores it if the tray fails.
+            tray::hide_on_launch(console);
+        }
         unsafe { set_green_palette() };
     }
     unsafe {
@@ -224,7 +219,7 @@ fn main() {
             }
         }
     }
-    if hide_hwnd != 0 {
+    if console != 0 {
         use crossterm::{execute, terminal};
         let _ = execute!(std::io::stdout(), terminal::SetTitle("Rewind"));
         unsafe { set_console_size(110, 28) };
@@ -233,9 +228,6 @@ fn main() {
             let menu = GetSystemMenu(HWND(console as *mut _), false);
             let _ = DeleteMenu(menu, SC_CLOSE, MF_BYCOMMAND);
             set_window_icon(console);
-        }
-        if to_tray {
-            tray::hide(console);
         }
     }
 
@@ -258,9 +250,9 @@ fn main() {
         update::start_auto(move || c.settings.lock().unwrap().check_updates);
     }
     let failed: shell::Failed = Arc::default();
-    let shell = shell::start(ctrl.clone(), hide_hwnd, failed.clone());
+    let shell = shell::start(ctrl.clone(), console, to_tray, failed.clone());
 
-    let res = tui::Tui::new(ctrl.clone(), rx, failed, hide_hwnd).run();
+    let res = tui::Tui::new(ctrl.clone(), rx, failed, console).run();
     QUIT.store(true, Ordering::SeqCst);
     let _ = shell.join();
     if ctrl.pending_saves() != 0 {
@@ -313,20 +305,6 @@ unsafe fn set_green_palette() {
     info.srWindow.Right += 1;
     info.srWindow.Bottom += 1;
     let _ = SetConsoleScreenBufferInfoEx(out, &info);
-}
-
-/// Console window handle, whether this process is its only user, and whether
-/// it is a Windows Terminal pseudo-console (which cannot be hidden).
-fn console_info() -> (isize, bool, bool) {
-    unsafe {
-        let h = GetConsoleWindow();
-        let mut list = [0u32; 4];
-        let owned = GetConsoleProcessList(&mut list) == 1;
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(h, &mut buf) as usize;
-        let class = String::from_utf16_lossy(&buf[..n]);
-        (h.0 as isize, owned, class == "PseudoConsoleWindow")
-    }
 }
 
 /// Console closed / logoff / shutdown: stop recording cleanly first.

@@ -245,6 +245,23 @@ enum MHit {
 const MARK_W: u16 = 2;
 const LABEL_W: u16 = 26;
 
+#[cfg(test)]
+pub(crate) fn probe_escape(hwnd: isize) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let settings = Settings {
+        output_dir: std::env::temp_dir().join(format!("rewind-esc-{}", std::process::id())),
+        replay_enabled: false,
+        ..Settings::default()
+    };
+    let ctrl = Arc::new(Controller::new(settings, tx));
+    let mut tui = Tui::new(ctrl, rx, Arc::default(), hwnd);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    tui.menu = Some(dashboard::ClipMenu::new(PathBuf::new(), (0, 0)));
+    tui.key(esc);
+    assert!(tui.menu.is_none() && tray::is_visible(hwnd));
+    tui.key(esc);
+}
+
 impl Tui {
     pub fn new(
         ctrl: Arc<Controller>,
