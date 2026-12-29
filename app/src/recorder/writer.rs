@@ -90,7 +90,8 @@ impl Current {
         slot: u64,
         manager: Option<&IMFDXGIDeviceManager>,
         encoder: &mut mf::SegmentEncoder,
-    ) -> Result<&mut mf::VideoSegWriter, String> {
+        epoch: &mut u64,
+    ) -> Result<&mut mf::VideoSegWriter, mf::VideoError> {
         if self.video.is_none() {
             let Spec {
                 w,
@@ -101,6 +102,7 @@ impl Current {
                 ..
             } = spec;
             let path = dir.join(format!("seg{:06}.mp4", self.entry.index));
+            let generation = encoder.generation();
             let (writer, memory) = encoder.open(
                 (spec.storage == StorageMode::Disk).then_some(path.as_path()),
                 (w, h),
@@ -109,6 +111,13 @@ impl Current {
                 codec,
                 manager,
             )?;
+            if encoder.generation() != generation {
+                // Backend transitions may change the MP4 stream description.
+                // Audio may already have opened this segment: update its
+                // metadata before any video or finalized entry is published.
+                *epoch += 1;
+                self.entry.epoch = *epoch;
+            }
             self.memory = memory;
             self.entry.base_slot = slot;
             self.video = Some(writer);
@@ -305,7 +314,7 @@ impl History {
         slot: u64,
         manager: Option<&IMFDXGIDeviceManager>,
         input: mf::VideoFrame<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), mf::VideoError> {
         if self
             .cur
             .as_ref()
@@ -323,7 +332,14 @@ impl History {
         } else {
             0
         };
-        let writer = cur.encoder(&self.session.dir, spec, slot, manager, &mut self.encoder)?;
+        let writer = cur.encoder(
+            &self.session.dir,
+            spec,
+            slot,
+            manager,
+            &mut self.encoder,
+            &mut self.epoch,
+        )?;
         self.encoder.write(writer, input, local)?;
         cur.has_picture = true;
         cur.entry.start_ms = cur.entry.start_ms.min(now);
@@ -570,7 +586,7 @@ fn process(h: &mut History, rx: Receiver<WriterMsg>, t0: Instant, queue: &SaveQu
         }
         // A direct transform failure need not imply a failed capture
         // device. Give the standard GPU writer a chance before CPU fallback.
-        let standard_gpu = matches!(msg, Some(WriterMsg::Gpu { .. })) && h.encoder.using_standard();
+        let gpu_frame = matches!(msg, Some(WriterMsg::Gpu { .. }));
         let media = timestamp.unwrap_or(now);
         let result = match msg {
             Some(WriterMsg::Stop) => Ok(()),
@@ -619,12 +635,12 @@ fn process(h: &mut History, rx: Receiver<WriterMsg>, t0: Instant, queue: &SaveQu
                 h.shared.frames_dropped.fetch_add(1, Relaxed);
                 Ok(())
             }
-            Some(WriterMsg::Video { slot, data, .. }) => {
-                h.record(media, avi::KIND_VIDEO, slot, &data)
-            }
-            Some(WriterMsg::Audio { track, pos, data }) => {
-                h.record(media, avi::KIND_AUDIO + track, pos, &data)
-            }
+            Some(WriterMsg::Video { slot, data, .. }) => h
+                .record(media, avi::KIND_VIDEO, slot, &data)
+                .map_err(Into::into),
+            Some(WriterMsg::Audio { track, pos, data }) => h
+                .record(media, avi::KIND_AUDIO + track, pos, &data)
+                .map_err(Into::into),
             Some(WriterMsg::Raw { slot, data }) => {
                 h.frame(media, slot, None, mf::VideoFrame::Nv12(&data))
             }
@@ -633,12 +649,13 @@ fn process(h: &mut History, rx: Receiver<WriterMsg>, t0: Instant, queue: &SaveQu
                 None => Err("Нет устройства кодировщика".into()),
             },
         };
-        if let Err(msg) = result {
-            if standard_gpu {
+        if let Err(error) = result {
+            if gpu_frame && error.is_standard_encoder() {
                 h.shared
                     .gpu_failed
                     .store(true, std::sync::atomic::Ordering::Release);
             }
+            let msg = String::from(error);
             h.abandon();
             h.epoch += 1;
             while pending.pop_front().is_some() {

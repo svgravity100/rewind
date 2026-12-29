@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 use windows::core::VARIANT;
 use windows::Win32::System::Com::CoTaskMemFree;
 
+#[cfg(test)]
+pub(crate) mod tests;
+
 pub enum VideoFrame<'a> {
     Nv12(&'a [u8]),
     Texture(&'a IMFSample),
@@ -16,18 +19,55 @@ pub enum VideoFrame<'a> {
 #[derive(Default)]
 pub struct SegmentEncoder {
     session: Option<Nvenc>,
-    standard: bool,
+    backend: Option<Backend>,
+    generation: u64,
     retrying: bool,
+    probe: Probe,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Nvenc,
+    Standard,
+}
+
+#[derive(Default)]
+enum Probe {
+    #[default]
+    Ready,
+    Cooldown(Instant),
+    Unsupported,
 }
 
 impl SegmentEncoder {
+    /// The backend of the last successfully opened writer.
     pub fn using_standard(&self) -> bool {
-        self.standard
+        self.backend == Some(Backend::Standard)
+    }
+
+    /// Changes only when a successfully opened segment uses a different backend.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     #[cfg(test)]
     pub(crate) fn using_nvenc(&self) -> bool {
         self.session.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_next_nvenc_output(&mut self, delay: Duration) {
+        self.session.as_mut().unwrap().output_delay = Some(delay);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn suppress_nvenc_events(&mut self) {
+        self.session.as_mut().unwrap().suppress_events = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_nvenc_cooldown(&mut self) {
+        tests::expire_cooldown(self);
     }
 
     pub fn open(
@@ -38,12 +78,12 @@ impl SegmentEncoder {
         bitrate: u32,
         codec: Codec,
         manager: Option<&IMFDXGIDeviceManager>,
-    ) -> Result<(VideoSegWriter, Option<MemoryVideo>), String> {
+    ) -> Result<(VideoSegWriter, Option<MemoryVideo>), VideoError> {
         startup()?;
-        if self.session.is_none() && !self.standard {
+        if self.session.is_none() && self.should_probe(Instant::now()) {
             match Nvenc::new(w, h, fps, bitrate, codec, manager) {
                 Ok(Some(session)) => self.session = Some(session),
-                Ok(None) => self.standard = true,
+                Ok(None) => self.unsupported(),
                 Err(err) => self.failed(&err),
             }
         }
@@ -57,29 +97,90 @@ impl SegmentEncoder {
                 }
                 None => None,
             };
-            match session.start(sink, fps) {
-                Ok(writer) => return Ok(writer),
+            match session.start() {
+                Ok(ty) => {
+                    let writer = match Nvenc::open_sink(sink, &ty, fps) {
+                        Ok(writer) => writer,
+                        Err(err) => {
+                            // The transform started, so discard it, but a
+                            // muxer failure does not count against NVENC.
+                            self.abort();
+                            return Err(err);
+                        }
+                    };
+                    self.probe = Probe::Ready;
+                    self.opened(Backend::Nvenc);
+                    return Ok(writer);
+                }
                 Err(err) => self.failed(&err),
             }
         }
-        match (path, manager) {
-            (None, _) => VideoSegWriter::create_memory(w, h, fps, bitrate, codec, manager)
-                .map(|(writer, mem)| (writer, Some(mem))),
-            (Some(p), Some(m)) => VideoSegWriter::create_gpu(p, w, h, fps, bitrate, codec, m)
-                .map(|writer| (writer, None)),
-            (Some(p), None) => {
-                VideoSegWriter::create(p, w, h, fps, bitrate, codec).map(|writer| (writer, None))
+        let writer = match (path, manager) {
+            (None, _) => {
+                VideoSegWriter::create_memory_classified(w, h, fps, bitrate, codec, manager)
+                    .map(|(writer, mem)| (writer, Some(mem)))
             }
+            (Some(p), Some(m)) => {
+                VideoSegWriter::create_with(p, w, h, fps, bitrate, codec, true, Some(m))
+                    .map(|writer| (writer, None))
+            }
+            (Some(p), None) => VideoSegWriter::create(p, w, h, fps, bitrate, codec)
+                .map(|writer| (writer, None))
+                .map_err(Into::into),
+        }?;
+        self.opened(Backend::Standard);
+        Ok(writer)
+    }
+
+    fn opened(&mut self, backend: Backend) {
+        let previous = self.backend.replace(backend);
+        if previous.is_some_and(|previous| previous != backend) {
+            self.generation += 1;
         }
+        let msg = match (previous, backend) {
+            (Some(Backend::Standard), Backend::Nvenc) => "Возврат к постоянному кодировщику",
+            (None | Some(Backend::Nvenc), Backend::Standard)
+                if !matches!(self.probe, Probe::Unsupported) =>
+            {
+                "Переход на резервный кодировщик"
+            }
+            _ => return,
+        };
+        crate::error_log::record("NVENC", msg);
     }
 
     fn failed(&mut self, err: &str) {
-        // Retry once with a fresh transform after a transient fault. Two
-        // consecutive failures select the standard writer for this epoch.
-        self.abort();
-        self.standard = self.retrying;
-        self.retrying = true;
+        self.fail_at(Instant::now());
         crate::error_log::record("NVENC", err);
+        if matches!(self.probe, Probe::Cooldown(_)) {
+            crate::error_log::record("NVENC", "Повторная попытка через 60 с на границе сегмента");
+        }
+    }
+
+    fn should_probe(&self, now: Instant) -> bool {
+        match self.probe {
+            Probe::Ready => true,
+            Probe::Cooldown(until) => now >= until,
+            Probe::Unsupported => false,
+        }
+    }
+
+    fn unsupported(&mut self) {
+        self.probe = Probe::Unsupported;
+    }
+
+    fn fail_at(&mut self, now: Instant) {
+        // After the second consecutive failure (including a failed cooldown
+        // probe), wait for another segment boundary at least 60 seconds away.
+        self.abort();
+        if self.retrying {
+            self.probe = Probe::Cooldown(now + RETRY_COOLDOWN);
+        }
+        self.retrying = true;
+    }
+
+    fn drained(&mut self) {
+        self.retrying = false;
     }
 
     pub fn abort(&mut self) {
@@ -91,31 +192,47 @@ impl SegmentEncoder {
         writer: &mut VideoSegWriter,
         input: VideoFrame<'_>,
         index: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), VideoError> {
         let Some(session) = &mut self.session else {
             return match input {
-                VideoFrame::Texture(sample) => writer.write_sample(sample, index),
-                VideoFrame::Nv12(bytes) => writer.write(bytes, index),
+                VideoFrame::Texture(sample) if self.using_standard() => {
+                    writer.write_sample_classified(sample, index)
+                }
+                VideoFrame::Texture(sample) => {
+                    writer.write_sample(sample, index).map_err(Into::into)
+                }
+                VideoFrame::Nv12(bytes) => writer.write(bytes, index).map_err(Into::into),
             };
         };
         let result = session.input(writer, input, index);
-        if let Err(err) = &result {
-            self.failed(err);
-        }
-        result
+        result.inspect_err(|error| self.note_nvenc_error(error))
     }
 
     pub fn drain(&mut self, writer: &VideoSegWriter) -> Result<(), String> {
         let Some(session) = &mut self.session else {
             return Ok(());
         };
-        let result = session.drain(writer);
-        if let Err(err) = &result {
-            self.failed(err);
-        } else {
-            self.retrying = false;
+        match session.drain(writer) {
+            Ok(()) => {
+                self.drained();
+                Ok(())
+            }
+            Err(error) => {
+                self.note_nvenc_error(&error);
+                Err(error.into())
+            }
         }
-        result
+    }
+
+    fn note_nvenc_error(&mut self, error: &VideoError) {
+        match error {
+            // This sink only muxes compressed output. A sink error abandons
+            // the segment, but says nothing about encoder health.
+            VideoError::Sink(_) => self.abort(),
+            VideoError::Other(message) | VideoError::StandardEncoder(message) => {
+                self.failed(message)
+            }
+        }
     }
 }
 
@@ -205,6 +322,10 @@ struct Nvenc {
     api: ICodecAPI,
     pending: VecDeque<i64>,
     first: bool,
+    #[cfg(test)]
+    output_delay: Option<Duration>,
+    #[cfg(test)]
+    suppress_events: bool,
 }
 
 impl Nvenc {
@@ -285,7 +406,7 @@ impl Nvenc {
             transform.SetInputType(0, &input, 0).map_err(&err)?;
             let flags = transform.GetOutputStreamInfo(0).map_err(&err)?.dwFlags;
             if flags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
-                return Err("NVENC не выдаёт собственные образцы".into());
+                return Ok(None);
             }
             transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
@@ -297,27 +418,38 @@ impl Nvenc {
                 api,
                 pending: VecDeque::new(),
                 first: true,
+                #[cfg(test)]
+                output_delay: None,
+                #[cfg(test)]
+                suppress_events: false,
             }))
         }
     }
 
-    fn start(
-        &mut self,
-        sink: Option<IMFSinkWriter>,
-        fps: u32,
-    ) -> Result<(VideoSegWriter, Option<MemoryVideo>), String> {
+    fn start(&mut self) -> Result<IMFMediaType, String> {
         self.first = true;
         let err = e("Начало сегмента NVENC");
-        // SAFETY: the previous stream has drained. Both media types are
-        // identical: the sink only packages already compressed samples.
+        // SAFETY: the previous stream has drained.
         unsafe {
             self.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(&err)?;
-            let ty = self.transform.GetOutputCurrentType(0).map_err(&err)?;
+            self.transform.GetOutputCurrentType(0).map_err(&err)
+        }
+    }
+
+    fn open_sink(
+        sink: Option<IMFSinkWriter>,
+        ty: &IMFMediaType,
+        fps: u32,
+    ) -> Result<(VideoSegWriter, Option<MemoryVideo>), VideoError> {
+        let err = e("Начало записи MP4");
+        // SAFETY: both media types are identical; the sink only packages
+        // already compressed samples.
+        unsafe {
             let begin = |w: IMFSinkWriter| {
-                let stream = w.AddStream(&ty).map_err(&err)?;
-                w.SetInputMediaType(stream, &ty, None).map_err(&err)?;
+                let stream = w.AddStream(ty).map_err(&err)?;
+                w.SetInputMediaType(stream, ty, None).map_err(&err)?;
                 w.BeginWriting().map_err(&err)?;
                 Ok(VideoSegWriter {
                     w,
@@ -339,7 +471,7 @@ impl Nvenc {
         writer: &VideoSegWriter,
         frame: VideoFrame<'_>,
         index: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), VideoError> {
         self.pump(writer, false)?;
         let t = index as i64 * HNS / writer.fps as i64;
         let dur = HNS / writer.fps as i64;
@@ -370,7 +502,7 @@ impl Nvenc {
         Ok(())
     }
 
-    fn drain(&mut self, writer: &VideoSegWriter) -> Result<(), String> {
+    fn drain(&mut self, writer: &VideoSegWriter) -> Result<(), VideoError> {
         // SAFETY: no more input is accepted until DrainComplete and the
         // next START_OF_STREAM. This does not destroy the hardware session.
         unsafe {
@@ -382,27 +514,24 @@ impl Nvenc {
         }
         self.pump(writer, true)?;
         if !self.pending.is_empty() {
-            return Err(format!("NVENC: потеряно кадров: {}", self.pending.len()));
+            return Err(format!("NVENC: потеряно кадров: {}", self.pending.len()).into());
         }
         Ok(())
     }
 
-    fn pump(&mut self, writer: &VideoSegWriter, draining: bool) -> Result<(), String> {
-        // Never block GetEvent indefinitely on device loss. Only wait when
-        // out of input credits or when a segment needs the last samples.
-        let deadline = Instant::now() + Duration::from_secs(3);
+    fn pump(&mut self, writer: &VideoSegWriter, draining: bool) -> Result<(), VideoError> {
         let err = e("Событие NVENC");
-        loop {
-            if Instant::now() >= deadline {
-                return Err("NVENC не отвечает".into());
+        pump_events(draining, || {
+            #[cfg(test)]
+            if self.suppress_events {
+                return Ok((None, self.pending.len()));
             }
             // SAFETY: the event queue belongs to this transform and has a
             // single consumer on the writer thread.
             let kind = unsafe {
                 let event = match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                     Err(x) if x.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                        std::thread::sleep(Duration::from_millis(1));
-                        continue;
+                        return Ok((None, self.pending.len()));
                     }
                     result => result.map_err(&err)?,
                 };
@@ -411,17 +540,12 @@ impl Nvenc {
             };
             if kind == METransformHaveOutput {
                 self.output(writer)?;
-            } else if (kind == METransformNeedInput && !draining)
-                || (kind == METransformDrainComplete && draining)
-            {
-                return Ok(());
-            } else if kind == MEError {
-                return Err("Ошибка асинхронного кодировщика NVENC".into());
             }
-        }
+            Ok((Some(kind), self.pending.len()))
+        })
     }
 
-    fn output(&mut self, writer: &VideoSegWriter) -> Result<(), String> {
+    fn output(&mut self, writer: &VideoSegWriter) -> Result<(), VideoError> {
         // SAFETY: the transform supplies the sample. Take ownership of both
         // COM outputs exactly once, including on a failed ProcessOutput.
         unsafe {
@@ -441,12 +565,58 @@ impl Nvenc {
             if self.first && sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 0 {
                 return Err("Сегмент NVENC начался не с ключевого кадра".into());
             }
+            #[cfg(test)]
+            if let Some(delay) = self.output_delay.take() {
+                std::thread::sleep(delay);
+            }
             writer
                 .w
                 .WriteSample(writer.stream, &sample)
-                .map_err(e("Запись кадра NVENC"))?;
+                .map_err(|error| VideoError::Sink(e("Запись кадра NVENC")(error)))?;
             self.first = false;
         }
         Ok(())
+    }
+}
+
+const EVENT_TIMEOUT: Duration = Duration::from_secs(3);
+const RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn pump_events(
+    draining: bool,
+    mut step: impl FnMut() -> Result<(Option<MF_EVENT_TYPE>, usize), VideoError>,
+) -> Result<(), VideoError> {
+    let target = if draining {
+        METransformDrainComplete
+    } else {
+        METransformNeedInput
+    };
+    let mut last_progress = Instant::now();
+    loop {
+        // Poll first: a sample write can block with the next event already
+        // queued. Useful output buys a fresh idle budget; unrelated events
+        // do not postpone the deadline.
+        let (kind, pending) = step()?;
+        if kind == Some(METransformHaveOutput) {
+            last_progress = Instant::now();
+            continue;
+        }
+        if kind == Some(target) {
+            return Ok(());
+        }
+        if kind == Some(MEError) {
+            return Err("Ошибка асинхронного кодировщика NVENC".into());
+        }
+        if last_progress.elapsed() >= EVENT_TIMEOUT {
+            let phase = if draining {
+                "дренирование"
+            } else {
+                "ожидание входа"
+            };
+            return Err(format!("NVENC не отвечает ({phase}; кадров в очереди: {pending})").into());
+        }
+        if kind.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

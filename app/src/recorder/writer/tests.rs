@@ -2,6 +2,8 @@ use super::*;
 use crate::settings::Codec;
 use std::sync::atomic::AtomicU64;
 
+mod nvenc_recovery;
+
 struct TestDir(PathBuf);
 impl Drop for TestDir {
     fn drop(&mut self) {
@@ -68,6 +70,41 @@ fn picture(h: &mut History, finished: &Receiver<Finalize>, slot: u64) -> Arc<Seg
     let (cur, seg) = finished.try_recv().unwrap();
     cur.finish(&seg).unwrap();
     seg
+}
+
+#[test]
+fn standard_gpu_initialization_failure_is_not_a_disk_open_failure() {
+    use windows::Win32::Media::MediaFoundation::MFCreateDXGIDeviceManager;
+
+    mf::com_init();
+    mf::startup().unwrap();
+    let mut manager = None;
+    unsafe { MFCreateDXGIDeviceManager(&mut 0, &mut manager).unwrap() };
+    let manager = manager.unwrap();
+    let mut outcomes = Vec::new();
+    for disk_error in [true, false] {
+        let (_root, mut h, _finished, _spills) = fixture(StorageMode::Disk);
+        h.spec.w = 640;
+        h.spec.h = 360;
+        h.spec.format = Format::Mp4;
+        mf::nvenc_force_standard(&mut h.encoder);
+        if disk_error {
+            h.current(0).unwrap();
+            // The records exist already, but the MP4 destination has no parent.
+            h.session.dir = h.session.dir.join("missing");
+        } else {
+            mf::fail_next_standard_input_type();
+        }
+        let err = h
+            .frame(0, 0, Some(&manager), mf::VideoFrame::Nv12(&[]))
+            .unwrap_err();
+        eprintln!("disk_error={disk_error}: {err:?}");
+        assert!(h.cur.as_ref().unwrap().video.is_none());
+        assert!(!h.encoder.using_standard(), "no writer was opened");
+        assert_eq!(matches!(err, mf::VideoError::Sink(_)), disk_error);
+        outcomes.push(err.is_standard_encoder());
+    }
+    assert_eq!(outcomes, [false, true]);
 }
 
 #[test]

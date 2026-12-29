@@ -19,6 +19,10 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 mod session;
+#[cfg(test)]
+pub(crate) use session::tests::{
+    expire_cooldown as nvenc_expire_cooldown, force_standard as nvenc_force_standard,
+};
 pub use session::{SegmentEncoder, VideoFrame};
 
 const HNS: i64 = 10_000_000;
@@ -307,6 +311,76 @@ impl MemoryVideo {
 // helper thread so the capture never stalls.
 unsafe impl Send for VideoSegWriter {}
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_STANDARD_INPUT_TYPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Debug)]
+pub(crate) enum VideoError {
+    Other(String),
+    StandardEncoder(String),
+    Sink(String),
+}
+
+impl VideoError {
+    pub(crate) fn is_standard_encoder(&self) -> bool {
+        matches!(self, Self::StandardEncoder(_))
+    }
+
+    fn standard_encoder(stage: &'static str, error: windows::core::Error) -> Self {
+        use windows::Win32::Foundation::{
+            ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED, ERROR_HANDLE_DISK_FULL, ERROR_WRITE_FAULT,
+            STG_E_ACCESSDENIED, STG_E_MEDIUMFULL, STG_E_WRITEFAULT,
+        };
+        // A standard sink writer runs both the encoder and the muxer. Only
+        // recognize explicit storage HRESULTs here; preserve other failures.
+        let storage = [
+            STG_E_ACCESSDENIED,
+            STG_E_MEDIUMFULL,
+            STG_E_WRITEFAULT,
+            ERROR_DISK_FULL.to_hresult(),
+            ERROR_DISK_QUOTA_EXCEEDED.to_hresult(),
+            ERROR_HANDLE_DISK_FULL.to_hresult(),
+            ERROR_WRITE_FAULT.to_hresult(),
+        ]
+        .contains(&error.code());
+        let message = e(stage)(error);
+        if storage {
+            Self::Sink(message)
+        } else {
+            Self::StandardEncoder(message)
+        }
+    }
+}
+
+impl From<String> for VideoError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for VideoError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl From<VideoError> for String {
+    fn from(error: VideoError) -> Self {
+        match error {
+            VideoError::Other(msg) | VideoError::StandardEncoder(msg) | VideoError::Sink(msg) => {
+                msg
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_standard_input_type() {
+    FAIL_STANDARD_INPUT_TYPE.set(true);
+}
+
 impl VideoSegWriter {
     pub fn create(
         path: &Path,
@@ -318,6 +392,7 @@ impl VideoSegWriter {
     ) -> Result<Self, String> {
         Self::create_with(path, w, h, fps, bitrate, codec, true, None)
             .or_else(|_| Self::create_with(path, w, h, fps, bitrate, codec, false, None))
+            .map_err(Into::into)
     }
 
     /// A writer that takes NV12 video-card textures (see `gpu`), hardware encoder only.
@@ -330,7 +405,7 @@ impl VideoSegWriter {
         codec: Codec,
         d3d: &IMFDXGIDeviceManager,
     ) -> Result<Self, String> {
-        Self::create_with(path, w, h, fps, bitrate, codec, true, Some(d3d))
+        Self::create_with(path, w, h, fps, bitrate, codec, true, Some(d3d)).map_err(Into::into)
     }
 
     /// Call on a COM-initialized thread. With a DXGI manager, accepts GPU NV12 samples; otherwise accepts CPU
@@ -343,6 +418,17 @@ impl VideoSegWriter {
         codec: Codec,
         d3d: Option<&IMFDXGIDeviceManager>,
     ) -> Result<(Self, MemoryVideo), String> {
+        Self::create_memory_classified(w, h, fps, bitrate, codec, d3d).map_err(Into::into)
+    }
+
+    fn create_memory_classified(
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        codec: Codec,
+        d3d: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<(Self, MemoryVideo), VideoError> {
         startup()?;
         let create = |hardware| {
             Self::memory_sink(hardware, d3d, |sw| {
@@ -351,7 +437,9 @@ impl VideoSegWriter {
         };
         match create(true) {
             Err(hardware) if d3d.is_none() => create(false).map_err(|software| {
-                format!("Аппаратный кодировщик: {hardware}; программный: {software}")
+                let hardware = String::from(hardware);
+                let software = String::from(software);
+                format!("Аппаратный кодировщик: {hardware}; программный: {software}").into()
             }),
             result => result,
         }
@@ -360,8 +448,8 @@ impl VideoSegWriter {
     fn memory_sink(
         hardware: bool,
         d3d: Option<&IMFDXGIDeviceManager>,
-        begin: impl FnOnce(IMFSinkWriter) -> Result<Self, String>,
-    ) -> Result<(Self, MemoryVideo), String> {
+        begin: impl FnOnce(IMFSinkWriter) -> Result<Self, VideoError>,
+    ) -> Result<(Self, MemoryVideo), VideoError> {
         // SAFETY: the writer retains its byte stream, and MemoryVideo owns a
         // separate reference to the backing stream until after finalization.
         unsafe {
@@ -384,7 +472,7 @@ impl VideoSegWriter {
             }
             let attrs = sink_writer_attrs(hardware, d3d).map_err(e("Запись MP4 в памяти"))?;
             let sw = MFCreateSinkWriterFromURL(PCWSTR::null(), &byte_stream, &attrs)
-                .map_err(e("Запись MP4 в памяти"))?;
+                .map_err(|error| VideoError::Sink(e("Запись MP4 в памяти")(error)))?;
             let mut writer = begin(sw)?;
             let finalized = Arc::new(AtomicBool::new(false));
             writer.finalized = Some(Arc::clone(&finalized));
@@ -402,10 +490,11 @@ impl VideoSegWriter {
         codec: Codec,
         hw: bool,
         d3d: Option<&IMFDXGIDeviceManager>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, VideoError> {
         startup()?;
         unsafe {
-            let sw = sink_writer(path, hw, d3d).map_err(e("Запись MP4"))?;
+            let sw = sink_writer(path, hw, d3d)
+                .map_err(|error| VideoError::Sink(e("Запись MP4")(error)))?;
             Self::begin(sw, w, h, fps, bitrate, codec)
         }
     }
@@ -417,7 +506,7 @@ impl VideoSegWriter {
         fps: u32,
         bitrate: u32,
         codec: Codec,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, VideoError> {
         unsafe {
             let (subtype, profile, name) = match codec {
                 Codec::H264 => (
@@ -457,11 +546,30 @@ impl VideoSegWriter {
                     bitrate.saturating_mul(3) / 2,
                 );
             }
-            if sw.SetInputMediaType(stream, &inp, params.as_ref()).is_err() {
-                sw.SetInputMediaType(stream, &inp, None)
-                    .map_err(e("Вход кодировщика видео"))?;
+            #[cfg(test)]
+            let fail_input_type = FAIL_STANDARD_INPUT_TYPE.replace(false);
+            let set_input_type = |params: Option<&IMFAttributes>| {
+                #[cfg(test)]
+                if fail_input_type {
+                    return Err(windows::core::Error::from(MF_E_INVALIDMEDIATYPE));
+                }
+                sw.SetInputMediaType(stream, &inp, params)
+            };
+            if set_input_type(params.as_ref()).is_err() {
+                set_input_type(None).map_err(|error| {
+                    VideoError::standard_encoder("Вход кодировщика видео", error)
+                })?;
             }
-            sw.BeginWriting().map_err(e("Начало записи MP4"))?;
+            sw.BeginWriting().map_err(|error| {
+                // BeginWriting can start the encoder or open the muxer.
+                let hardware = error.code() == MF_E_HW_MFT_FAILED_START_STREAMING;
+                let message = e("Начало записи MP4")(error);
+                if hardware {
+                    VideoError::StandardEncoder(message)
+                } else {
+                    VideoError::Other(message)
+                }
+            })?;
             Ok(Self {
                 w: sw,
                 stream,
@@ -503,12 +611,22 @@ impl VideoSegWriter {
 
     /// Write a ready sample (GPU mode: a video-card texture).
     pub fn write_sample(&mut self, s: &IMFSample, frame_index: u64) -> Result<(), String> {
+        self.write_sample_classified(s, frame_index)
+            .map_err(Into::into)
+    }
+
+    fn write_sample_classified(
+        &mut self,
+        s: &IMFSample,
+        frame_index: u64,
+    ) -> Result<(), VideoError> {
         let dur = HNS / self.fps as i64;
         let t = frame_index as i64 * HNS / self.fps as i64;
         unsafe {
-            s.SetSampleTime(t).map_err(e("Кадр"))?;
-            s.SetSampleDuration(dur).map_err(e("Кадр"))?;
-            self.w.WriteSample(self.stream, s).map_err(e("Кадр"))
+            let frame_error = |error| VideoError::standard_encoder("Кадр", error);
+            s.SetSampleTime(t).map_err(frame_error)?;
+            s.SetSampleDuration(dur).map_err(frame_error)?;
+            self.w.WriteSample(self.stream, s).map_err(frame_error)
         }
     }
 
